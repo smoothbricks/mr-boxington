@@ -586,7 +586,7 @@ fn path_specific_actions_bind_checkout_target_and_source_spelling() {
             digest: digest_of("source"),
         });
         invocation
-            .action_with_path_binding(context, bound)
+            .action_with_path_binding(context, bound, &PathAliases::default())
             .unwrap()
             .digest
     };
@@ -910,7 +910,9 @@ fn predictions_round_trip_through_normalized_names() {
             digest: digest_of("manifest"),
         },
     ];
-    let prediction = invocation.prediction(&context, 42).expect("prediction");
+    let prediction = invocation
+        .prediction(&context, 42, &PathAliases::default())
+        .expect("prediction");
     assert_eq!(prediction.version, PREDICTION_VERSION);
     assert_eq!(prediction.compiler_duration_ns, 42);
     assert_eq!(prediction.source_name, "a.c");
@@ -1458,26 +1460,26 @@ fn preprocessor_keys_retain_checkout_and_argument_spellings() {
     let (second, second_target) = checkout("second");
     let invocation = CcInvocation::parse(&argv(&["-E", "main.c", "-o", "main.i"])).unwrap();
     let digest = invocation
-        .invocation_digest(&context(&first, &first_target))
+        .invocation_digest(&context(&first, &first_target), &PathAliases::default())
         .unwrap();
     assert_ne!(
         digest,
         invocation
-            .invocation_digest(&context(&second, &second_target))
+            .invocation_digest(&context(&second, &second_target), &PathAliases::default())
             .unwrap()
     );
     let spelled = CcInvocation::parse(&argv(&["-E", "./main.c", "-o", "main.i"])).unwrap();
     assert_ne!(
         digest,
         spelled
-            .invocation_digest(&context(&first, &first_target))
+            .invocation_digest(&context(&first, &first_target), &PathAliases::default())
             .unwrap()
     );
     let compiled = CcInvocation::parse(&argv(&["-c", "main.c", "-o", "main.i"])).unwrap();
     assert_ne!(
         digest,
         compiled
-            .invocation_digest(&context(&first, &first_target))
+            .invocation_digest(&context(&first, &first_target), &PathAliases::default())
             .unwrap()
     );
 }
@@ -1600,7 +1602,9 @@ fn include_keys_with(
         path: root.join("src/a.c"),
         digest: digest_of("source"),
     });
-    let invocation_digest = invocation.invocation_digest(&context).unwrap();
+    let invocation_digest = invocation
+        .invocation_digest(&context, &PathAliases::default())
+        .unwrap();
     (
         invocation.action(context).unwrap().digest,
         invocation_digest,
@@ -1766,7 +1770,7 @@ fn a_prediction_records_whether_headers_read_the_search_order() {
             digest: digest_of("source"),
         });
         invocation
-            .prediction(&context, 0)
+            .prediction(&context, 0, &PathAliases::default())
             .unwrap()
             .search_order_dependent
     };
@@ -1790,7 +1794,9 @@ fn a_recorded_answer_is_dropped_when_the_scanned_files_change() {
             path,
         });
     }
-    let prediction = invocation.prediction(&context, 0).unwrap();
+    let prediction = invocation
+        .prediction(&context, 0, &PathAliases::default())
+        .unwrap();
     let discover = |prediction: &CcInputPrediction| {
         prediction
             .discover(
@@ -1954,7 +1960,9 @@ fn a_prediction_records_the_operands_it_scanned() {
         path: root.path().join("src/a.c"),
         digest: digest_of("source"),
     });
-    let prediction = invocation.prediction(&context, 0).unwrap();
+    let prediction = invocation
+        .prediction(&context, 0, &PathAliases::default())
+        .unwrap();
     assert_eq!(
         prediction.search_order_operands,
         Some(vec!["one.h".to_string(), "sub/x.h".to_string()])
@@ -1982,6 +1990,8 @@ fn include_next_in_a_system_header_does_not_keep_the_order() {
             digest: digest_of("input"),
         });
     }
-    let prediction = invocation.prediction(&context, 0).unwrap();
+    let prediction = invocation
+        .prediction(&context, 0, &PathAliases::default())
+        .unwrap();
     assert_eq!(prediction.search_order_dependent, Some(false));
 }
