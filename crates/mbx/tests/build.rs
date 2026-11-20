@@ -78,6 +78,9 @@ mod store_hardlink;
 #[path = "build/store_reserve.rs"]
 mod store_reserve;
 mod support;
+#[cfg(unix)]
+#[path = "build/zigbuild_environment.rs"]
+mod zigbuild_environment;
 
 /// Run `command`, failing with the last lines it printed if it has not finished
 /// within `limit` instead of hanging the suite. Output is read line by line
