@@ -223,18 +223,14 @@ pub(super) fn zigbuild_dispatch(name: &OsStr) -> Option<std::process::ExitCode> 
     command
         .args(std::env::args_os().skip(1))
         .env_remove(ZIGBUILD_CARGO_ENV)
-        .env_remove(ZIGBUILD_SHIMS_ENV);
+        .env_remove(ZIGBUILD_SHIMS_ENV)
+        .env(crate::session::ZIGBUILD_SESSION_ENV, "1");
     // Zig can change its system headers and its observable compiler stderr
     // after selecting a wrapper. Neither is described by the wrapper bytes.
     // Do not restore the outer build-script result either: that would skip
     // all compiler invocations, including the flag probes that read stderr.
-    if let Some(name) = ["ZIG_LIB_DIR", "ZIG_LIBC", "ZIG_VERBOSE_CC"]
-        .into_iter()
-        .find(|name| std::env::var_os(name).is_some())
-    {
-        command
-            .env(crate::session::CC_PASSTHROUGH_ENV, "1")
-            .env(crate::session::BUILD_SCRIPT_EXECUTION_ENV, "0");
+    if let Some(name) = crate::session::zigbuild_driver_override() {
+        command.env(crate::session::BUILD_SCRIPT_EXECUTION_ENV, "0");
         eprintln!("mbx[warning]: cargo-zigbuild native caching bypassed for {name}");
     } else if let Some(shims) = std::env::var_os(ZIGBUILD_SHIMS_ENV) {
         match crate::session::zigbuild_compilers(Path::new(&shims)) {

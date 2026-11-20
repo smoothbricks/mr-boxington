@@ -90,7 +90,7 @@ pub const CXX_SHIM_STEM: &str = "mbx-cxx";
 /// this name. Nothing is installed under it any more; it is only recognized.
 const LEGACY_CC_SHIM_STEM: &str = "mbx-cc";
 pub(crate) const PATH_SHIMS_ENV: &str = "MBX_CC_SHIM_COMPILERS";
-pub(crate) const CC_PASSTHROUGH_ENV: &str = "MBX_SESSION_CC_PASSTHROUGH";
+pub(crate) const ZIGBUILD_SESSION_ENV: &str = "MBX_SESSION_ZIGBUILD";
 pub(crate) const SOCKET_ENV: &str = "MBX_SOCKET";
 /// Set to `1` by `mbx exec` and to `0` by a Cargo session. A Cargo started
 /// under `mbx exec` inherits that session's socket but no rustc wrapper, so the
@@ -1581,7 +1581,10 @@ pub fn run_build_script_shim() -> ExitCode {
     // The wrapper lives in Cargo's target directory, so it can outlive the mbx
     // session that installed it. A later plain `cargo` invocation must remain
     // a transparent build-script call.
-    if session_socket().is_none() || !build_script_execution_requested() {
+    if session_socket().is_none()
+        || !build_script_execution_requested()
+        || !zigbuild_caches_allowed()
+    {
         return crate::build_script::run_real();
     }
     let _timing = crate::build_script::start_timing();
@@ -1767,7 +1770,20 @@ fn clang_cl_arguments(arguments: Vec<OsString>) -> Vec<OsString> {
 }
 
 pub(crate) fn cc_cache_requested() -> bool {
-    session_socket().is_some() && std::env::var_os(CC_PASSTHROUGH_ENV).is_none()
+    session_socket().is_some() && zigbuild_caches_allowed()
+}
+
+/// Driver overrides that change system headers or the compiler's stderr.
+pub(crate) fn zigbuild_driver_override() -> Option<&'static str> {
+    ["ZIG_LIB_DIR", "ZIG_LIBC", "ZIG_VERBOSE_CC"]
+        .into_iter()
+        .find(|name| std::env::var_os(name).is_some())
+}
+
+fn zigbuild_caches_allowed() -> bool {
+    // Cargo can add [env] values after the launcher hands it the command.
+    // Check again here, where the script or compiler actually receives them.
+    std::env::var_os(ZIGBUILD_SESSION_ENV).is_none() || zigbuild_driver_override().is_none()
 }
 
 /// Drop mbx's shim directories from the `PATH` the real compiler inherits.
