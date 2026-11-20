@@ -10958,3 +10958,140 @@ fn a_precompiled_header_built_under_mbx_keys_its_users_alike_in_every_checkout()
         "the user of a precompiled header built from the same headers and flags should hit in another checkout"
     );
 }
+#[cfg(unix)]
+#[test]
+fn zigbuild_hands_late_compilers_to_the_same_cache_session() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    write_project(&project);
+    let cargo_home = root.path().join("cargo-home");
+    let bin = cargo_home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let extension = bin.join("cargo-zigbuild");
+    // The external command's CARGO convention is the cargo-options boundary:
+    // pass the generated target tools, but not CARGO, to its selected command.
+    std::fs::write(
+        &extension,
+        "#!/bin/sh\n\
+         test \"$1\" = zigbuild && shift || exit 1\n\
+         cargo=$CARGO\n\
+         unset CARGO\n\
+         export CC_fixture_linux=\"$ZIG_TEST_TOOL\" AR_fixture_linux=\"$ZIG_TEST_TOOL\"\n\
+         export CARGO_TARGET_FIXTURE_LINUX_LINKER=\"$ZIG_TEST_TOOL\"\n\
+         exec \"$cargo\" build \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tool = bin.join("real compiler");
+    let write_driver = |value| {
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = -v ]; then exec cc \"$@\"; fi\n\
+                 exec cc '-DWRAPPER_VALUE=\"{value}\"' \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_driver("original");
+    std::fs::write(
+        project.join("probe.c"),
+        "const char value[] = WRAPPER_VALUE;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("build.rs"),
+        r#"
+fn main() {
+    let compiler = std::path::PathBuf::from(std::env::var_os("CC_fixture_linux").unwrap());
+    let real = std::env::var_os("ZIG_TEST_TOOL").unwrap();
+    // Cargo discovers the extension here, but must not add it to tool PATH.
+    let path = std::env::var_os("PATH").unwrap();
+    assert!(!std::env::split_paths(&path)
+        .any(|entry| Some(entry.as_path()) == std::path::Path::new(&real).parent()));
+    assert_eq!(std::env::var_os("AR_fixture_linux").unwrap(), real);
+    assert_eq!(std::env::var_os("CARGO_TARGET_FIXTURE_LINUX_LINKER").unwrap(), real);
+    if std::env::var("ZIG_TEST_CC").unwrap() == "1" {
+        assert_ne!(compiler.as_os_str(), real);
+        assert!(compiler.file_name().unwrap().to_str().unwrap().starts_with("mbx-c-"));
+    } else {
+        assert_eq!(compiler.as_os_str(), real);
+    }
+    let object = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("probe.o");
+    let status = std::process::Command::new(compiler)
+        .args(["-g", "-c", "probe.c", "-o"]).arg(object).status().unwrap();
+    assert!(status.success());
+    println!("cargo:rerun-if-changed=probe.c");
+    println!("cargo:rerun-if-env-changed=CC_fixture_linux");
+}
+"#,
+    )
+    .unwrap();
+    let cache = root.path().join("cache");
+    for (name, setting, value, outcome) in [
+        ("first", "1", "original", Some("unconsulted")),
+        ("second", "1", "original", Some("hit")),
+        ("changed", "1", "modified", Some("miss")),
+        ("disabled", "0", "modified", None),
+    ] {
+        if name == "changed" {
+            write_driver(value);
+        }
+        let target = root.path().join(format!("target-{name}"));
+        let mut command = mbx_command();
+        // A sandbox may provide a short socket path while reserving TMPDIR for
+        // fixtures elsewhere. This setting chooses no cache or compiler.
+        if let Some(session_root) = std::env::var_os("MBX_SESSION_ROOT") {
+            command.env("MBX_SESSION_ROOT", session_root);
+        }
+        cargo_with_command(
+            command,
+            &project,
+            &cache,
+            &root.path().join(format!("report-{name}.json")),
+            &[
+                "zigbuild",
+                "--offline",
+                "--target-dir",
+                target.to_str().unwrap(),
+            ],
+            &[
+                ("CARGO_HOME", cargo_home.to_str().unwrap()),
+                ("MBX_CC", setting),
+                ("ZIG_TEST_CC", setting),
+                // Make every build invoke the C driver even when Cargo's
+                // higher-level execution result could be restored instead.
+                ("MBX_BUILD_SCRIPT_EXECUTION", "0"),
+                ("ZIG_TEST_TOOL", tool.to_str().unwrap()),
+            ],
+        );
+        let objects = find_files(&target, |path| path.ends_with("probe.o"));
+        assert_eq!(objects.len(), 1, "{name}: {objects:?}");
+        let object = std::fs::read(&objects[0]).unwrap();
+        assert!(
+            object
+                .windows(value.len())
+                .any(|bytes| bytes == value.as_bytes()),
+            "{name} did not compile with the selected wrapper's argument"
+        );
+        let events = find_files(&cache.join("actions/sessions/v1"), |path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        });
+        let text = std::fs::read_to_string(events.last().unwrap()).unwrap();
+        let event = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["crate_name"] == "cc:probe.c");
+        assert_eq!(
+            event
+                .as_ref()
+                .and_then(|event| event["outcome"]["kind"].as_str()),
+            outcome,
+            "{name}: {event:?}"
+        );
+    }
+}
+

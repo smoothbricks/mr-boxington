@@ -177,7 +177,7 @@ pub fn dispatch() -> Option<ExitCode> {
             return Some(run_transparent_cc(compiler, arguments));
         }
         if session_socket().is_some() {
-            match crate::cc::compile(&compiler, &arguments, language) {
+            match crate::cc::compile(&compiler, &arguments, language, None) {
                 Ok(code) => return Some(code),
                 Err(error) => record_cc_bypass(&error),
             }

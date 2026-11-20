@@ -49,6 +49,8 @@ pub(crate) use server::{SOCKET_FILE, create_fifo, socket_bind_unavailable};
 pub(crate) use shims::CC_CRATE_ENV;
 #[cfg(all(test, windows))]
 use shims::link_path_shim;
+#[cfg(unix)]
+pub(crate) use shims::zigbuild_compilers;
 use shims::{CcShims, install_cc_shims, install_session_shims, is_shim_directory};
 pub use shims::{
     PathShims, ShimLink, install_path_shims, install_shim, install_shim_named, shim_file_name,
@@ -866,6 +868,11 @@ impl CacheSession {
         {
             warn!("CMake compiler launchers are unavailable: {error:#}");
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn native_shims_dir(&self) -> &Path {
+        &self.cmake_shims_dir
     }
 
     /// Warm the recorded actions for a Cargo command without running Cargo.
@@ -1688,7 +1695,9 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
     if invoked_as_clang_cl() {
         return run_clang_cl_alias(arguments);
     }
-    let compiler = match real_compiler(language) {
+    let invoked = shim_invocation_name();
+    let late_driver = invoked.as_deref().and_then(shims::late_compiler_digest);
+    let compiler = match real_compiler(language, invoked.as_deref()) {
         Ok(compiler) => compiler,
         Err(error) => {
             eprintln!(
@@ -1706,7 +1715,7 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
     if session_socket().is_none() {
         return run_transparent_cc(compiler, arguments);
     }
-    match crate::cc::compile(&compiler, &arguments, language) {
+    match crate::cc::compile(&compiler, &arguments, language, late_driver) {
         Ok(exit_code) => return exit_code,
         Err(error) => {
             record_cc_bypass(&error);
@@ -1795,12 +1804,14 @@ fn path_without_shim_directories(path: &OsStr) -> Option<OsString> {
 /// inherit. A shim invoked with no pin searches `PATH` for the name it was
 /// invoked under, skipping any candidate that is this binary, so an inherited
 /// `CC` or a stale shim directory cannot make the shim call itself.
-fn real_compiler(language: CcLanguage) -> Result<OsString> {
-    let invoked = shim_invocation_name();
-    if let Some(name) = invoked.as_deref()
+fn real_compiler(language: CcLanguage, invoked: Option<&str>) -> Result<OsString> {
+    if let Some(name) = invoked
         && let Some(compiler) = pinned_path_shim(name)
     {
         return Ok(compiler.into_os_string());
+    }
+    if let Some(name) = invoked.filter(|name| shims::late_compiler_digest(name).is_some()) {
+        eyre::bail!("no real compiler is pinned for {name}");
     }
     let pinned = match language {
         CcLanguage::C => REAL_CC_ENV,
@@ -1813,7 +1824,6 @@ fn real_compiler(language: CcLanguage) -> Result<OsString> {
     // session shim names have no driver of their own and fall back to the
     // platform default.
     let name = invoked
-        .as_deref()
         .filter(|name| path_shim_language(name).is_some())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| language.default_driver().to_string());

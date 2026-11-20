@@ -45,7 +45,12 @@ const PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
 /// An `Err` is a bypass: the caller runs the real compiler transparently. Only
 /// a successful compile is ever published, so a compiler error always reaches
 /// the build exactly as it would have without mbx.
-pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -> Result<ExitCode> {
+pub fn compile(
+    compiler: &OsStr,
+    arguments: &[OsString],
+    language: CcLanguage,
+    late_driver: Option<&str>,
+) -> Result<ExitCode> {
     let _timing = crate::phase_timing::start("cc", None);
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;
@@ -76,6 +81,11 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         invocation.sysroot(),
         identity.family,
     )?;
+    // Zigbuild's wrapper contributes argv before our argv begins. Its verbose
+    // probe cannot describe all of those flags, even with the same target.
+    if let Some(driver) = late_driver {
+        environment.insert("MBX_CC_DRIVER_IDENTITY".into(), Some(driver.into()));
+    }
     if preprocessing {
         // With debug working-directory markers, GCC can honor a logical PWD
         // alias. It is output text, so it must also be part of the action key.

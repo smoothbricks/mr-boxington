@@ -698,6 +698,15 @@ fn cargo_with_settings_bypass_log_and_roots(
         if let Some(test_runner) = &test_runner {
             test_runner.environment(&mut environment)?;
         }
+        #[cfg(unix)]
+        if let Some(route) = super::external_cargo::ExternalCargoRoute::prepare(
+            &expanded,
+            session_dir.path(),
+            config.cc.then(|| session.native_shims_dir()),
+            &environment,
+        )? {
+            route.environment(&mut environment)?;
+        }
         if settings.plain_output {
             environment.insert("CARGO_TERM_PROGRESS_WHEN".into(), "never".into());
         }

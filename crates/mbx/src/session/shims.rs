@@ -72,16 +72,21 @@ impl CcShims {
     /// name a build invokes is the one its makefiles recorded, which an older
     /// mbx may have written. See [`legacy_cc_shim_name`].
     pub(super) fn pins(&self) -> BTreeMap<String, PathBuf> {
-        self.targeted
-            .iter()
-            .flat_map(|targeted| {
-                legacy_cc_shim_name(&targeted.shim_name)
-                    .into_iter()
-                    .chain(std::iter::once(targeted.shim_name.clone()))
-                    .map(|name| (name, targeted.real.clone()))
-            })
-            .collect()
+        targeted_pins(&self.targeted)
     }
+}
+
+fn targeted_pins(targeted: &[TargetedCompiler]) -> BTreeMap<String, PathBuf> {
+    targeted
+        .iter()
+        .flat_map(|compiler| {
+            legacy_cc_shim_name(&compiler.shim_name)
+                .filter(|_| late_compiler_digest(&compiler.shim_name).is_none())
+                .into_iter()
+                .chain(std::iter::once(compiler.shim_name.clone()))
+                .map(|name| (name, compiler.real.clone()))
+        })
+        .collect()
 }
 
 /// Whether an environment variable is how the `cc` crate names a compiler for
@@ -198,7 +203,7 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
     // Wrapped first, because a cross image is entitled to ship the driver it
     // cross-compiles with and no host `cc` at all. Deciding there is nothing to
     // do before looking would leave exactly that build uncached.
-    let targeted = wrap_targeted_compilers(&executable, shims_dir)?;
+    let targeted = wrap_targeted_compilers(&executable, shims_dir, CompilerHandoff::Ambient)?;
     if real_cc.is_none() && real_cxx.is_none() && targeted.is_empty() {
         debug!("no C or C++ compiler was found on PATH; build script compiles are not cached");
         return Ok(None);
@@ -230,7 +235,11 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
 /// asked for by name is wrapped, and only when the name resolves to a single
 /// executable -- a value like `ccache gcc` is a command, not a path, and is
 /// left alone.
-fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<TargetedCompiler>> {
+fn wrap_targeted_compilers(
+    executable: &Path,
+    shims_dir: &Path,
+    timing: CompilerHandoff,
+) -> Result<Vec<TargetedCompiler>> {
     let mut wrapped = Vec::new();
     for (variable, value) in std::env::vars() {
         let Some(language) = targeted_compiler_language(&variable) else {
@@ -240,13 +249,24 @@ fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<Ta
             debug!("{variable} does not name a single executable; it is left as it is");
             continue;
         };
-        // Named for the variable so one shim binary can serve several
-        // compilers, telling them apart by the name it was invoked under.
-        let shim_name = format!(
-            "{}-{}",
-            language.shim_stem(),
-            variable.to_ascii_lowercase().replace(['.', '/'], "_")
-        );
+        let variable_name = variable.to_ascii_lowercase().replace('.', "_");
+        let shim_name = match timing {
+            CompilerHandoff::Ambient => format!("{}-{variable_name}", language.shim_stem()),
+            #[cfg(unix)]
+            CompilerHandoff::Zigbuild => {
+                let digest = CacheDigest::blake3_file(&real)
+                    .wrap_err_with(|| format!("failed to identify {}", real.display()))?;
+                // Zig's wrapper also changes its argv filtering based on
+                // the Rust version cargo-zigbuild handed it.
+                let hash = match std::env::var("CARGO_ZIGBUILD_RUSTC_VERSION") {
+                    Ok(version) => {
+                        CacheDigest::blake3(format!("{}\0{version}", digest.hash).as_bytes()).hash
+                    }
+                    Err(_) => digest.hash,
+                };
+                format!("{}-late-{variable_name}-{hash}", language.shim_stem())
+            }
+        };
         let shim = shims_dir.join(shim_file_name(&shim_name));
         link_path_shim(executable, &shim)?;
         wrapped.push(TargetedCompiler {
@@ -260,6 +280,49 @@ fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<Ta
     Ok(wrapped)
 }
 
+enum CompilerHandoff {
+    Ambient,
+    #[cfg(unix)]
+    Zigbuild,
+}
+
+pub(super) fn late_compiler_digest(shim: &str) -> Option<&str> {
+    shim.strip_prefix("mbx-c-late-")
+        .or_else(|| shim.strip_prefix("mbx-cxx-late-"))?
+        .rsplit_once('-')
+        .map(|(_, digest)| digest)
+}
+
+/// Install the target compiler paths first visible at cargo-zigbuild's child
+/// Cargo. Leave its linker, archiver and arguments alone. Any pins inherited
+/// from the enclosing session are still needed by its previously chosen tools.
+#[cfg(unix)]
+pub(crate) fn zigbuild_compilers(shims_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let executable = native_shim_target()?;
+    let targeted = wrap_targeted_compilers(&executable, shims_dir, CompilerHandoff::Zigbuild)?;
+    if targeted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut pins: BTreeMap<String, PathBuf> = std::env::var(super::PATH_SHIMS_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?
+        .unwrap_or_default();
+    pins.extend(targeted_pins(&targeted));
+    let mut environment: BTreeMap<_, _> = targeted
+        .into_iter()
+        .map(|compiler| {
+            (
+                compiler.variable,
+                compiler.shim.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    environment.insert(super::PATH_SHIMS_ENV.into(), serde_json::to_string(&pins)?);
+    Ok(environment)
+}
+
 /// Resolve a compiler a build named, rejecting anything that is not one path.
 pub(super) fn resolve_named_compiler(
     value: &str,
@@ -267,13 +330,18 @@ pub(super) fn resolve_named_compiler(
     shims: &Path,
 ) -> Option<PathBuf> {
     let value = value.trim();
-    if value.is_empty() || value.split_whitespace().count() != 1 {
+    if value.is_empty() {
         return None;
     }
     let candidate = Path::new(value);
     let resolved = if candidate.is_absolute() {
         candidate.is_file().then(|| candidate.to_path_buf())
     } else {
+        // Like cc-rs, an existing absolute path is one executable even when
+        // it contains spaces; a bare command with arguments stays untouched.
+        if value.split_whitespace().count() != 1 {
+            return None;
+        }
         resolve_on_path_excluding(value, executable, shims)
     }?;
     // A build already pointed at a shim -- this session's, or one an outer

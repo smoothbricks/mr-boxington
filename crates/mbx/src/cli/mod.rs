@@ -23,6 +23,8 @@ mod doctor;
 mod edit;
 mod exec;
 mod explain;
+#[cfg(unix)]
+mod external_cargo;
 mod gc;
 pub(crate) use gc::{schedule_low_disk_sweep, spawn_collector_from};
 pub mod launch;
