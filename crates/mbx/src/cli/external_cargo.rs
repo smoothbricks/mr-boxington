@@ -65,13 +65,12 @@ impl ExternalCargoRoute {
         native_shims: Option<&Path>,
         environment: &BTreeMap<String, String>,
     ) -> Result<Option<Self>> {
-        let (command, program, zigbuild_shims) = match super::launch::cargo_subcommand(arguments) {
-            Some("clippy") => ("clippy", CARGO_CLIPPY, None),
-            Some("zigbuild") if native_shims.is_some() => {
-                ("zigbuild", "cargo-zigbuild", native_shims)
-            }
+        let (command, program) = match super::launch::cargo_subcommand(arguments) {
+            Some("clippy") => ("clippy", CARGO_CLIPPY),
+            Some("zigbuild") => ("zigbuild", "cargo-zigbuild"),
             _ => return Ok(None),
         };
+        let zigbuild = command == "zigbuild";
         let cargo_home = super::launch::cargo_home(
             &std::env::current_dir()?,
             &super::launch::current_environment(),
@@ -83,8 +82,9 @@ impl ExternalCargoRoute {
         };
         // Cargo tries an unlisted CARGO_HOME/bin before PATH. List it
         // explicitly for discovery, then restore the extension's PATH.
-        let implicit_home_bin = zigbuild_shims
-            .and(cargo_home.as_deref())
+        let implicit_home_bin = cargo_home
+            .as_deref()
+            .filter(|_| zigbuild)
             .map(|home| home.join("bin"))
             .filter(|bin| installed.parent() == Some(bin))
             .filter(|bin| {
@@ -93,7 +93,7 @@ impl ExternalCargoRoute {
                     .is_some_and(|path| std::env::split_paths(path).any(|entry| entry == *bin))
             });
         let directory = directory.join(command);
-        if zigbuild_shims.is_some() {
+        if zigbuild {
             std::fs::create_dir(&directory)?;
             let child = crate::session::install_shim_named(
                 &std::env::current_exe()?,
@@ -125,7 +125,7 @@ impl ExternalCargoRoute {
         }
         Ok(Some(Self {
             bin: directory.join("bin"),
-            zigbuild_shims: zigbuild_shims.map(Path::to_path_buf),
+            zigbuild_shims: native_shims.filter(|_| zigbuild).map(Path::to_path_buf),
             implicit_home_bin,
         }))
     }
@@ -224,7 +224,19 @@ pub(super) fn zigbuild_dispatch(name: &OsStr) -> Option<std::process::ExitCode> 
         .args(std::env::args_os().skip(1))
         .env_remove(ZIGBUILD_CARGO_ENV)
         .env_remove(ZIGBUILD_SHIMS_ENV);
-    if let Some(shims) = std::env::var_os(ZIGBUILD_SHIMS_ENV) {
+    // Zig can change its system headers and its observable compiler stderr
+    // after selecting a wrapper. Neither is described by the wrapper bytes.
+    // Do not restore the outer build-script result either: that would skip
+    // all compiler invocations, including the flag probes that read stderr.
+    if let Some(name) = ["ZIG_LIB_DIR", "ZIG_LIBC", "ZIG_VERBOSE_CC"]
+        .into_iter()
+        .find(|name| std::env::var_os(name).is_some())
+    {
+        command
+            .env(crate::session::CC_PASSTHROUGH_ENV, "1")
+            .env(crate::session::BUILD_SCRIPT_EXECUTION_ENV, "0");
+        eprintln!("mbx[warning]: cargo-zigbuild native caching bypassed for {name}");
+    } else if let Some(shims) = std::env::var_os(ZIGBUILD_SHIMS_ENV) {
         match crate::session::zigbuild_compilers(Path::new(&shims)) {
             Ok(environment) => {
                 command.envs(environment);

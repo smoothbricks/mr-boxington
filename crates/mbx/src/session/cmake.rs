@@ -14,8 +14,8 @@ use super::shims::{
     CcShims, is_target_triple, link_path_shim, native_shim_target, resolve_on_path,
 };
 use super::{
-    pin_names_a_compiler, record_cc_bypass, reserve_stderr_for_compiler, run_transparent_cc,
-    session_socket,
+    cc_cache_requested, pin_names_a_compiler, record_cc_bypass, reserve_stderr_for_compiler,
+    run_transparent_cc,
 };
 use eyre::Result;
 use mbx_cache_cc::CcLanguage;
@@ -176,7 +176,7 @@ pub fn dispatch() -> Option<ExitCode> {
         if !pin_names_a_compiler(Path::new(&compiler), current.as_deref()) {
             return Some(run_transparent_cc(compiler, arguments));
         }
-        if session_socket().is_some() {
+        if cc_cache_requested() {
             match crate::cc::compile(&compiler, &arguments, language, None) {
                 Ok(code) => return Some(code),
                 Err(error) => record_cc_bypass(&error),

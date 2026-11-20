@@ -402,6 +402,9 @@ On Unix, `cargo zigbuild` also caches C and C++ compilations using the target
 compiler it selects after startup. mbx wraps that compiler in the child Cargo
 command; cargo-zigbuild still selects the linker and archiver and supplies all
 its compiler arguments. Only debug paths are remapped, not `__FILE__` values.
+`ZIG_LIB_DIR`, `ZIG_LIBC` and `ZIG_VERBOSE_CC` select headers or compiler
+diagnostics outside that identity. When any is set, this invocation runs
+native compiles and Cargo build scripts without reusing either cache.
 
 If mbx cannot safely model a compiler call, it runs the real compiler without
 caching that call. Run `mbx explain` to see why a build bypassed the cache, or

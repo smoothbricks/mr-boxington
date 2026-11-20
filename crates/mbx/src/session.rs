@@ -90,6 +90,7 @@ pub const CXX_SHIM_STEM: &str = "mbx-cxx";
 /// this name. Nothing is installed under it any more; it is only recognized.
 const LEGACY_CC_SHIM_STEM: &str = "mbx-cc";
 pub(crate) const PATH_SHIMS_ENV: &str = "MBX_CC_SHIM_COMPILERS";
+pub(crate) const CC_PASSTHROUGH_ENV: &str = "MBX_SESSION_CC_PASSTHROUGH";
 pub(crate) const SOCKET_ENV: &str = "MBX_SOCKET";
 /// Set to `1` by `mbx exec` and to `0` by a Cargo session. A Cargo started
 /// under `mbx exec` inherits that session's socket but no rustc wrapper, so the
@@ -1712,7 +1713,7 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
     // ordinary way a persisted compiler path is invoked: a build configured
     // under `mbx exec` and then built without it. Stand aside before probing
     // anything, so that costs one exec rather than a compiler query first.
-    if session_socket().is_none() {
+    if !cc_cache_requested() {
         return run_transparent_cc(compiler, arguments);
     }
     match crate::cc::compile(&compiler, &arguments, language, late_driver) {
@@ -1763,6 +1764,10 @@ fn clang_cl_arguments(arguments: Vec<OsString>) -> Vec<OsString> {
     std::iter::once(OsString::from("--driver-mode=cl"))
         .chain(arguments)
         .collect()
+}
+
+pub(crate) fn cc_cache_requested() -> bool {
+    session_socket().is_some() && std::env::var_os(CC_PASSTHROUGH_ENV).is_none()
 }
 
 /// Drop mbx's shim directories from the `PATH` the real compiler inherits.
