@@ -48,6 +48,10 @@ fn zigbuild_passes_through_unpinned_driver_environment_at_both_cache_layers() {
             "cc-disabled",
             Some(("ZIG_VERBOSE_CC", "1", "zig cc command\n")),
         ),
+        (
+            "cargo-config",
+            Some(("ZIG_LIBC", "config-libc", "selected Zig libc config-libc\n")),
+        ),
     ] {
         let project = root.path().join(name).join("zigbuild-fixture");
         write_project(&project);
@@ -79,7 +83,17 @@ fn main() {
             command.env_remove(variable);
         }
         if let Some((variable, value, _)) = override_ {
-            command.env(variable, value);
+            if name == "cargo-config" {
+                let config = project.join(".cargo");
+                std::fs::create_dir(&config).unwrap();
+                std::fs::write(
+                    config.join("config.toml"),
+                    format!("[env]\n{variable} = \"{value}\"\n"),
+                )
+                .unwrap();
+            } else {
+                command.env(variable, value);
+            }
         }
         let (_, output) = cargo_with_command(
             command,
@@ -124,12 +138,14 @@ fn main() {
                 !hit("cc:probe.c"),
                 "{name}: reused an object with different compiler behavior"
             );
-            assert!(
-                output.contains(&format!(
-                    "cargo-zigbuild native caching bypassed for {variable}"
-                )),
-                "{name}: missing bypass explanation"
-            );
+            if name != "cargo-config" {
+                assert!(
+                    output.contains(&format!(
+                        "cargo-zigbuild native caching bypassed for {variable}"
+                    )),
+                    "{name}: missing bypass explanation"
+                );
+            }
             let actual = if variable == "ZIG_VERBOSE_CC" {
                 &stderr
             } else {
