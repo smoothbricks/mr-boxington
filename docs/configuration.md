@@ -398,6 +398,11 @@ build scripts, such as the native code built by `*-sys` crates. No project
 changes are required: for the duration of the mbx command, build scripts use
 mbx's compiler wrappers.
 
+On Unix, `cargo zigbuild` also caches C and C++ compilations using the target
+compiler it selects after startup. mbx wraps that compiler in the child Cargo
+command; cargo-zigbuild still selects the linker and archiver and supplies all
+its compiler arguments. Only debug paths are remapped, not `__FILE__` values.
+
 If mbx cannot safely model a compiler call, it runs the real compiler without
 caching that call. Run `mbx explain` to see why a build bypassed the cache, or
 read the

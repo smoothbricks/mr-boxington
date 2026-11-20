@@ -773,10 +773,13 @@ fn restore_launch_path(build: &OsStr, launch: &OsStr, original: &OsStr) -> Resul
 
 /// Capture Cargo's selected executable before normal mbx CLI dispatch.
 pub fn dispatch() -> Option<ExitCode> {
-    if std::env::args_os()
-        .next()
-        .is_none_or(|arg| Path::new(&arg).file_stem() != Some(OsStr::new(SHIM)))
-    {
+    let invoked = std::env::args_os().next()?;
+    let name = Path::new(&invoked).file_stem()?;
+    #[cfg(unix)]
+    if let Some(code) = super::external_cargo::zigbuild_dispatch(name) {
+        return Some(code);
+    }
+    if name != SHIM {
         return None;
     }
     let result = (|| -> Result<()> {
