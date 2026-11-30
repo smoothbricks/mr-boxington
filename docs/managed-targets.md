@@ -264,11 +264,17 @@ mbx[target]: copied 302 registry build units from /home/me/src/project
 ```
 
 mbx tries other managed targets, most recently used first, and copies from the
-first one with units for this checkout's dependencies. Where the filesystem
-records access times, it copies only the units that profile's latest build
-read. The same profile below each target triple the other checkout built is
-copied too, so a target chosen in Cargo configuration is covered. Copies are
-reflinks where the filesystem supports them.
+first one with units for this checkout's dependencies. Only the dependencies
+the build can read are copied: those the packages it names with `-p` reach in
+`Cargo.lock`, or every one in the lockfile when it names none. A later build
+of other packages restores theirs from the cache. Where the filesystem records
+access times, it copies only the units that profile's latest build read. The
+same profile below each target triple the other checkout built is copied too,
+so a target chosen in Cargo configuration is covered. A directory below
+`target/` named for no target that rustc knows, such as one a
+`--target-dir target/lint` gives a lint of its own, is another build's and is
+neither copied nor counted as this build's. Copies are reflinks where the
+filesystem supports them.
 
 Every profile of the build, the host's and each target's, comes from that one
 checkout. rustc names each dependency of a crate by the crate hash it had in
@@ -293,10 +299,17 @@ the other checkout. The first `cargo check` in a new worktree then checks only
 the workspace's own crates. mbx skips this step when:
 
 - this checkout has built the profile, for the host or for any target
+- a build in this checkout holds the Cargo lock of any of the profiles
 - the Cargo running this build is older than 1.100
-- a build holds the Cargo lock of any of the profiles in either checkout; mbx
-  then tries the next checkout
+- the build reaches no registry or Git package
 - no other checkout was built by Cargo 1.100 or later
+
+mbx never takes the other checkout's Cargo locks, so a build there never waits
+for a copy. A unit Cargo rebuilds there while mbx copies it is left out: Cargo
+empties a unit's fingerprint before rebuilding it, and rustc gives what it
+writes a new modification time, so mbx publishes a copied unit only when its
+fingerprint reads the same as before the copy and every other file kept its
+size and time.
 
 Path dependencies and workspace members are never copied. Cargo trusts their
 source modification times, so a copied unit could pass as fresh with another

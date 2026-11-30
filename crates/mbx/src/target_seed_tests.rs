@@ -1,8 +1,12 @@
 use super::*;
 use std::time::SystemTime;
 
-/// The lanes below a managed target: the check lane's and the editor's.
-const LANES: [&str; 2] = ["check", "rust-analyzer"];
+/// The targets rustc names in these tests' donors.
+fn triples() -> BTreeSet<String> {
+    ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"]
+        .map(str::to_owned)
+        .into()
+}
 
 /// Seed a build's own profiles, outside any lane.
 fn seed(
@@ -11,14 +15,7 @@ fn seed(
     packages: &BTreeSet<String>,
     donors: &[Donor],
 ) -> SeedOutcome {
-    super::seed(
-        view,
-        Path::new(""),
-        &LANES.map(Path::new),
-        profiles,
-        packages,
-        donors,
-    )
+    super::seed(view, Path::new(""), profiles, packages, &triples(), donors)
 }
 
 const LOCKFILE: &str = r#"
@@ -52,10 +49,159 @@ source = "git+https://example.com/shared?rev=abc#abc"
 #[test]
 fn registry_packages_leave_out_every_name_a_path_package_uses() {
     assert_eq!(
-        registry_packages(LOCKFILE),
+        registry_packages(LOCKFILE, None),
         BTreeSet::from(["serde".to_owned()])
     );
-    assert!(registry_packages("not toml [").is_empty());
+    assert!(registry_packages("not toml [", None).is_empty());
+}
+
+const WORKSPACE_LOCKFILE: &str = r#"
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["dup 1.0.0", "local", "serde"]
+
+[[package]]
+name = "local"
+version = "0.1.0"
+dependencies = ["itoa"]
+
+[[package]]
+name = "tool"
+version = "0.1.0"
+dependencies = ["dup 2.0.0", "rand"]
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["serde_derive"]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "itoa"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rand"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "dup"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["one"]
+
+[[package]]
+name = "dup"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["two"]
+
+[[package]]
+name = "one"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "two"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+
+/// A build reads only the units of the packages its own reach, so only those
+/// are copied: AxE's `-p axe-vm-abi` depends on no registry package, and its
+/// seed copied every one of the workspace's 1,500 registry units.
+#[test]
+fn registry_packages_are_those_the_named_packages_reach() {
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let reached = |roots: &[&str]| registry_packages(WORKSPACE_LOCKFILE, Some(&names(roots)));
+
+    assert_eq!(
+        reached(&["app"]),
+        names(&["dup", "itoa", "one", "serde", "serde_derive"])
+    );
+    assert_eq!(reached(&["tool"]), names(&["dup", "rand", "two"]));
+    assert_eq!(
+        reached(&["local", "tool"]),
+        names(&["dup", "itoa", "rand", "two"])
+    );
+    let every = names(&["dup", "itoa", "one", "rand", "serde", "serde_derive", "two"]);
+    assert_eq!(registry_packages(WORKSPACE_LOCKFILE, None), every);
+    assert_eq!(
+        reached(&["app", "missing"]),
+        every,
+        "a package the lockfile does not hold leaves nothing to reach from"
+    );
+}
+
+#[test]
+fn cargo_packages_are_the_packages_a_command_selects() {
+    let selected = |words: &[&str]| {
+        cargo_packages(
+            &words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .map(|packages| packages.into_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(selected(&["build"]), None);
+    assert_eq!(
+        selected(&[
+            "run",
+            "--quiet",
+            "-p",
+            "axe-vm-abi",
+            "--bin",
+            "x",
+            "--",
+            "-p",
+            "other"
+        ]),
+        Some(vec!["axe-vm-abi".to_owned()])
+    );
+    assert_eq!(
+        selected(&[
+            "test",
+            "--package=serde@1.0.228",
+            "-pitoa",
+            "--package",
+            "rand:0.9.2"
+        ]),
+        Some(vec![
+            "itoa".to_owned(),
+            "rand".to_owned(),
+            "serde".to_owned()
+        ])
+    );
+    assert_eq!(
+        selected(&[
+            "build",
+            "-p",
+            "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.228"
+        ]),
+        Some(vec!["serde".to_owned()])
+    );
+    assert_eq!(selected(&["build", "-p", "app", "--workspace"]), None);
+    assert_eq!(selected(&["build", "-p", "serde*"]), None);
+    assert_eq!(
+        selected(&["build", "-p", "https://github.com/example/app"]),
+        None
+    );
 }
 
 #[test]
@@ -242,8 +388,11 @@ fn a_donor_without_cargo_1_100_units_is_skipped_for_the_next() {
     );
 }
 
+/// A seed can take minutes on a busy disk, so it never takes the donor's Cargo
+/// lock: AxE's `-p axe-vm-abi` held another checkout's `debug/.cargo-lock` for
+/// minutes while it copied, and that checkout's own build waited all of them.
 #[test]
-fn a_donor_profile_a_build_is_using_is_skipped() {
+fn a_build_in_the_donor_never_waits_on_a_seed() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
@@ -258,8 +407,118 @@ fn a_donor_profile_a_build_is_using_is_skipped() {
         &[donor(from.path())],
     );
 
+    assert_eq!(outcome.units, 1);
+    assert!(
+        to.path()
+            .join("debug/build/serde/0123456789abcdef")
+            .is_dir()
+    );
+}
+
+#[test]
+fn a_profile_a_build_in_this_checkout_holds_is_not_seeded() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    std::fs::create_dir_all(to.path().join("debug")).unwrap();
+    let mut building = fslock::LockFile::open(&to.path().join("debug/.cargo-lock")).unwrap();
+    assert!(building.try_lock().unwrap());
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
     assert_eq!(outcome, SeedOutcome::default());
     assert!(!to.path().join("debug/build").exists());
+}
+
+/// Cargo empties a unit's fingerprint before it rebuilds the unit, and rustc
+/// gives each output it writes a new modification time, so a copy taken while
+/// the donor rebuilds the unit reads as changed and is not published. A build
+/// that only uses the unit moves its fingerprint's time under
+/// `-Zmtime-on-use`, which leaves the copy good.
+#[test]
+fn a_copy_is_torn_only_when_the_unit_was_rebuilt_meanwhile() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let unit = unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    let fingerprint = unit.join("fingerprint");
+    let before = file_contents(&fingerprint).unwrap();
+    let mut read = Vec::new();
+    let links = Links {
+        source: &unit,
+        destination: &to.path().join("unit"),
+        donor: &donor(from.path()),
+    };
+    copy_tree(&unit, &to.path().join("staging"), &links, &mut read).unwrap();
+    assert!(unchanged(&read, &fingerprint));
+
+    let later = SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(fingerprint.join("lib-x"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    assert_eq!(
+        file_contents(&fingerprint).unwrap(),
+        before,
+        "a use is not a rebuild"
+    );
+    assert!(unchanged(&read, &fingerprint));
+
+    std::fs::write(fingerprint.join("lib-x"), b"").unwrap();
+    assert_ne!(
+        file_contents(&fingerprint).unwrap(),
+        before,
+        "Cargo started a rebuild"
+    );
+    std::fs::File::options()
+        .write(true)
+        .open(unit.join("out/x.d"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    assert!(!unchanged(&read, &fingerprint), "rustc rewrote an output");
+}
+
+/// A directory below the target named for no target is not one of the
+/// build's profiles: AxE's lints keep target directories of their own there
+/// (`--target-dir target/cargo-lint`), and each first build of a checkout
+/// copied all of theirs as well, minutes of copying no build was waiting on.
+#[test]
+fn a_target_directory_below_the_target_is_not_taken_for_a_triple() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    unit(
+        &from.path().join("cargo-lint/debug"),
+        "serde",
+        "fedcba9876543210",
+    );
+    // Nor is a lint's own build a build of this profile.
+    unit(
+        &to.path().join("cargo-lint/debug"),
+        "serde",
+        "fedcba9876543210",
+    );
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 1);
+    assert!(
+        to.path()
+            .join("debug/build/serde/0123456789abcdef")
+            .is_dir()
+    );
 }
 
 /// A unit standing for a crate that rustc compiled in `build`: what it holds
@@ -297,9 +556,11 @@ const ARC_SWAP: &str = "aarch64-apple-darwin/debug/build/arc-swap/a6e3c4e34bae86
 /// unit from one checkout beside rustversion's host unit from another is
 /// fresh to Cargo and fails in rustc with E0463 "can't find crate for
 /// `arc_swap`": SmoothBricks' gate, 2026-10-31, built from units copied from
-/// AxE's train5, which had taken them from two checkouts the same way.
+/// AxE's train5, which had taken them from two checkouts the same way. A
+/// donor in the middle of a build still gives every profile, all of them its
+/// own.
 #[test]
-fn a_donor_busy_in_one_profile_gives_no_profile() {
+fn a_busy_donor_gives_every_profile_from_itself() {
     let busy = tempfile::tempdir().unwrap();
     let idle = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
@@ -325,12 +586,12 @@ fn a_donor_busy_in_one_profile_gives_no_profile() {
         ],
     );
 
-    assert_eq!(outcome.donor, Some(PathBuf::from("/checkouts/idle")));
-    assert_eq!(compiled_by(to.path(), RUSTVERSION).as_deref(), Some("idle"));
+    assert_eq!(outcome.donor, Some(PathBuf::from("/checkouts/busy")));
+    assert_eq!(compiled_by(to.path(), RUSTVERSION).as_deref(), Some("busy"));
     assert_eq!(
         compiled_by(to.path(), ARC_SWAP).as_deref(),
-        Some("idle"),
-        "arc-swap compiled against the busy checkout's rustversion was copied beside the idle one's"
+        Some("busy"),
+        "arc-swap compiled against one checkout's rustversion was copied beside another's"
     );
 }
 
@@ -793,9 +1054,9 @@ fn a_lane_is_seeded_from_the_same_lane_in_the_donor() {
     let outcome = super::seed(
         to.path(),
         Path::new("check"),
-        &LANES.map(Path::new),
         &[PathBuf::from("debug")],
         &registry(),
+        &triples(),
         &[donor(from.path())],
     );
 

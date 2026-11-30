@@ -990,7 +990,10 @@ fn seed_target_view(
     let Ok(lockfile) = std::fs::read_to_string(workspace_root.join("Cargo.lock")) else {
         return;
     };
-    let packages = crate::target_seed::registry_packages(&lockfile);
+    let packages = crate::target_seed::registry_packages(
+        &lockfile,
+        crate::target_seed::cargo_packages(arguments).as_ref(),
+    );
     if packages.is_empty() {
         return;
     }
@@ -1014,16 +1017,10 @@ fn seed_target_view(
     if !supported {
         return;
     }
-    let lanes = [
-        super::CHECK_LANE_TARGET_DIR,
-        super::RUST_ANALYZER_TARGET_DIR,
-    ]
-    .map(|directory| {
-        Path::new(directory)
-            .strip_prefix("target")
-            .unwrap_or(Path::new(directory))
-    });
-    let outcome = crate::target_seed::seed(view, lane, &lanes, &profiles, &packages, &donors);
+    // A directory below the target named for none of these is a lane or a
+    // target directory of its own, never one of this build's profiles.
+    let triples = crate::managed_linker::target_list(arguments);
+    let outcome = crate::target_seed::seed(view, lane, &profiles, &packages, &triples, &donors);
     if let Some(donor) = outcome.donor {
         crate::session::note(&format!(
             "mbx[target]: copied {} registry build units from {}",

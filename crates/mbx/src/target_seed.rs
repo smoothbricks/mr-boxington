@@ -28,13 +28,20 @@
 //!   rustc names a crate's dependencies by crate hash, which two checkouts can
 //!   give the same unit differently, and a target's units read the host
 //!   profile's proc macros. See [`seed`].
+//! - Only the packages the build can read are copied: the lockfile's
+//!   dependency closure of the packages it names with `-p`. Every unit is many
+//!   files, and no build is waiting on the rest; a later build of other
+//!   packages restores those from the cache.
+//! - The donor's Cargo locks are never taken, so a seed never holds up a build
+//!   in the other checkout. A unit is published only if nothing in it changed
+//!   while it was copied. See [`copy_unit`].
 //!
 //! A unit copied from the other checkout that this build does not use is
 //! removed later by [`crate::target_units`] like any other unused unit.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Where each unit is copied before it is renamed into place.
 const STAGING_SUFFIX: &str = ".mbx-seeding-";
@@ -116,9 +123,50 @@ pub(crate) fn profile_directories(arguments: &[String]) -> Vec<PathBuf> {
     directories
 }
 
-/// The registry and git packages in a lockfile: those with a `source`, less
-/// any name a path package also uses.
-pub(crate) fn registry_packages(lockfile: &str) -> BTreeSet<String> {
+/// The packages a Cargo command names with `-p` or `--package`, or `None` when
+/// it names none, builds the whole workspace, or names one by a pattern.
+pub(crate) fn cargo_packages(arguments: &[String]) -> Option<BTreeSet<String>> {
+    let mut packages = BTreeSet::new();
+    let mut arguments = arguments
+        .iter()
+        .take_while(|argument| argument.as_str() != "--");
+    while let Some(argument) = arguments.next() {
+        let spec = match argument.as_str() {
+            "--workspace" | "--all" => return None,
+            "-p" | "--package" => arguments.next()?.as_str(),
+            other => match other
+                .strip_prefix("--package=")
+                .or_else(|| other.strip_prefix("-p"))
+            {
+                Some(spec) => spec,
+                None => continue,
+            },
+        };
+        packages.insert(package_name(spec)?);
+    }
+    (!packages.is_empty()).then_some(packages)
+}
+
+/// The name in a Cargo package spec: `name`, `name@1.0`, `name:1.0`, or a URL
+/// ending `#name@1.0`. `None` for a pattern or a URL without a name, either of
+/// which can mean several packages.
+fn package_name(spec: &str) -> Option<String> {
+    let spec = spec.rsplit('#').next().unwrap_or(spec);
+    if spec.contains('/') {
+        return None;
+    }
+    let name = spec.split(['@', ':']).next().unwrap_or(spec).trim();
+    (!name.is_empty() && !name.contains(['*', '?', '['])).then(|| name.to_owned())
+}
+
+/// The registry and git packages a build of `roots` can read: those with a
+/// `source` in the lockfile's dependency closure of `roots`, less any name a
+/// path package also uses. Every one in the lockfile when `roots` is `None`
+/// or names a package the lockfile does not hold.
+pub(crate) fn registry_packages(
+    lockfile: &str,
+    roots: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
     let Ok(lock) = lockfile.parse::<toml::Table>() else {
         return BTreeSet::new();
     };
@@ -127,30 +175,82 @@ pub(crate) fn registry_packages(lockfile: &str) -> BTreeSet<String> {
         .and_then(toml::Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut registry = BTreeSet::new();
-    let mut path = BTreeSet::new();
-    for package in packages {
-        let Some(name) = package.get("name").and_then(toml::Value::as_str) else {
-            continue;
-        };
-        if package.get("source").is_some() {
-            registry.insert(name.to_owned());
-        } else {
-            path.insert(name.to_owned());
+    fn name(package: &toml::Value) -> Option<&str> {
+        package.get("name").and_then(toml::Value::as_str)
+    }
+    let path = packages
+        .iter()
+        .filter(|package| package.get("source").is_none())
+        .filter_map(name)
+        .collect::<BTreeSet<_>>();
+    let reached = roots
+        .and_then(|roots| dependency_closure(packages, roots))
+        .unwrap_or_else(|| (0..packages.len()).collect());
+    reached
+        .into_iter()
+        .map(|index| &packages[index])
+        .filter(|package| package.get("source").is_some())
+        .filter_map(name)
+        .filter(|name| !path.contains(name))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lockfile packages `roots` reach, by index, themselves included, along
+/// every dependency the lockfile records: normal, build and dev, for every
+/// platform. `None` when a root is not in the lockfile.
+fn dependency_closure(
+    packages: &[toml::Value],
+    roots: &BTreeSet<String>,
+) -> Option<BTreeSet<usize>> {
+    let field = |index: usize, key: &str| packages[index].get(key).and_then(toml::Value::as_str);
+    let mut by_name = BTreeMap::<&str, Vec<usize>>::new();
+    for index in 0..packages.len() {
+        if let Some(name) = field(index, "name") {
+            by_name.entry(name).or_default().push(index);
         }
     }
-    &registry - &path
+    let mut pending = Vec::new();
+    for root in roots {
+        pending.extend(by_name.get(root.as_str())?.iter().copied());
+    }
+    let mut reached = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !reached.insert(index) {
+            continue;
+        }
+        let dependencies = packages[index]
+            .get("dependencies")
+            .and_then(toml::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for dependency in dependencies.iter().filter_map(toml::Value::as_str) {
+            // `name`, `name version` or `name version (source)`: the version
+            // is written only when the lockfile holds the name more than once.
+            let mut words = dependency.split_whitespace();
+            let Some(name) = words.next() else {
+                continue;
+            };
+            let version = words.next();
+            let candidates = by_name.get(name).map(Vec::as_slice).unwrap_or_default();
+            pending.extend(candidates.iter().copied().filter(|&candidate| {
+                version.is_none_or(|version| field(candidate, "version") == Some(version))
+            }));
+        }
+    }
+    Some(reached)
 }
 
 /// Copy `packages`' units into the profiles, relative to `lane` in `view`, of
 /// a build that has built none of them. `lane` is empty for a build's own
 /// profiles, or the directory a check lane or the editor writes below the
-/// managed target, whose units come from the same directory in each donor;
-/// `lanes` names every such directory, so a build never takes another lane's
-/// profiles for a target triple's. `profiles` starts with the host profile;
-/// the same profile below any target triple a donor has built is seeded too,
-/// since a target chosen by Cargo configuration or `host-tuple` never appears
-/// as a directory name in the arguments.
+/// managed target, whose units come from the same directory in each donor.
+/// `profiles` starts with the host profile; the same profile below any target
+/// triple a donor has built, a directory named for one of `triples`, is seeded
+/// too, since a target chosen by Cargo configuration or `host-tuple` never
+/// appears as a directory name in the arguments. Any other directory there is
+/// not this build's: a lane, or a target directory of its own that a
+/// `--target-dir` below `target/` names.
 ///
 /// Every profile comes from one donor: the first, most recent first, with
 /// usable units. rustc names each dependency of a crate by the crate hash it
@@ -165,9 +265,9 @@ pub(crate) fn registry_packages(lockfile: &str) -> BTreeSet<String> {
 pub(crate) fn seed(
     view: &Path,
     lane: &Path,
-    lanes: &[&Path],
     profiles: &[PathBuf],
     packages: &BTreeSet<String>,
+    triples: &BTreeSet<String>,
     donors: &[Donor],
 ) -> SeedOutcome {
     let Some(host) = profiles.first() else {
@@ -181,7 +281,7 @@ pub(crate) fn seed(
         profiles
             .iter()
             .cloned()
-            .chain(lane_profiles(view, lane, lanes, host))
+            .chain(lane_profiles(view, lane, host, triples))
             .any(|profile| destination.join(profile).join("build").exists())
     };
     if built() {
@@ -192,14 +292,14 @@ pub(crate) fn seed(
         let candidates = profiles
             .iter()
             .cloned()
-            .chain(lane_profiles(&donor.directory, lane, lanes, host))
+            .chain(lane_profiles(&donor.directory, lane, host, triples))
             .filter(|profile| has_units(&source.join(profile).join("build")))
             .collect::<BTreeSet<_>>();
         if candidates.is_empty() {
             continue;
         }
         match seed_profiles(donor, &source, &destination, &candidates, packages, built) {
-            Ok(Copied::Units(0) | Copied::Busy) => {}
+            Ok(Copied::Units(0)) => {}
             Ok(Copied::Units(units)) => {
                 return SeedOutcome {
                     units,
@@ -216,19 +316,21 @@ pub(crate) fn seed(
     SeedOutcome::default()
 }
 
-/// `host`, and the same profile below each directory of `lane` in `root`
-/// other than another lane: a target triple's.
-fn lane_profiles(root: &Path, lane: &Path, lanes: &[&Path], host: &Path) -> Vec<PathBuf> {
-    let others = lanes
-        .iter()
-        .map(|other| root.join(other))
-        .collect::<Vec<_>>();
+/// `host`, and the same profile below each directory of `lane` in `root` that
+/// names a target in `triples`.
+fn lane_profiles(
+    root: &Path,
+    lane: &Path,
+    host: &Path,
+    triples: &BTreeSet<String>,
+) -> Vec<PathBuf> {
     let mut profiles = vec![host.to_path_buf()];
     profiles.extend(
         subdirectories(&root.join(lane))
             .into_iter()
-            .filter(|directory| !others.contains(directory))
-            .filter_map(|triple| Some(Path::new(triple.file_name()?).join(host))),
+            .filter_map(|directory| directory.file_name()?.to_str().map(str::to_owned))
+            .filter(|name| triples.contains(name))
+            .map(|triple| Path::new(&triple).join(host)),
     );
     profiles
 }
@@ -238,9 +340,8 @@ enum Copied {
     /// Units copied; none means the donor had nothing usable, and the next
     /// donor is worth trying.
     Units(u64),
-    /// A build holds one of the profiles in either checkout.
-    Busy,
-    /// A build in this checkout started one of the profiles first.
+    /// A build in this checkout holds one of the profiles, or started one
+    /// first, so nothing may be seeded beside it.
     Built,
 }
 
@@ -253,8 +354,11 @@ fn has_units(build: &Path) -> bool {
     })
 }
 
-/// Copy `profiles`' units from one donor, holding every one of their Cargo
-/// locks in both checkouts first, so neither builds any of them meanwhile.
+/// Copy `profiles`' units from one donor, holding this checkout's Cargo lock of
+/// each of them first, so no build here starts one meanwhile. The donor's locks
+/// are left alone: a seed can take minutes on a busy disk, and a build in the
+/// donor would wait on it all that time. [`copy_unit`] publishes only the
+/// units that did not change while they were copied.
 fn seed_profiles(
     donor: &Donor,
     source: &Path,
@@ -263,16 +367,12 @@ fn seed_profiles(
     packages: &BTreeSet<String>,
     built: impl Fn() -> bool,
 ) -> std::io::Result<Copied> {
-    let mut locks = Vec::with_capacity(2 * profiles.len());
+    let mut locks = Vec::with_capacity(profiles.len());
     for profile in profiles {
-        let Some(lock) = try_lock(&source.join(profile).join(".cargo-lock"))? else {
-            return Ok(Copied::Busy);
-        };
-        locks.push(lock);
         let into = destination.join(profile);
         std::fs::create_dir_all(&into)?;
         let Some(lock) = try_lock(&into.join(".cargo-lock"))? else {
-            return Ok(Copied::Busy);
+            return Ok(Copied::Built);
         };
         locks.push(lock);
     }
@@ -295,7 +395,7 @@ fn seed_profiles(
     Ok(Copied::Units(units))
 }
 
-/// Copy one profile's units, which the caller holds both Cargo locks of.
+/// Copy one profile's units, which the caller holds this checkout's Cargo lock of.
 fn copy_units(
     donor: &Donor,
     source: &Path,
@@ -385,7 +485,7 @@ fn copy_build_script_shims(
             name.to_string_lossy(),
             std::process::id()
         ));
-        let copied = copy_tree(&entry.path(), &staging, &links)
+        let copied = copy_tree(&entry.path(), &staging, &links, &mut Vec::new())
             .and_then(|()| std::fs::rename(&staging, &pinned));
         if copied.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
@@ -404,6 +504,16 @@ fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {
 /// directory beside the profile's `build/`. Nothing is created under `build/`
 /// until the unit is complete, since a `build/` directory is what tells the
 /// next donor this profile has been built.
+///
+/// No lock keeps the donor's Cargo from rebuilding the unit meanwhile, so the
+/// copy is published only if it is of one build. Cargo empties a unit's
+/// fingerprint before it rebuilds the unit, and rustc gives every output it
+/// writes a new modification time: a unit whose fingerprint reads the same
+/// after the copy as before, and whose other files kept their sizes and times,
+/// was not rebuilt while it was copied. Fingerprint files are compared by
+/// content, since `-Zmtime-on-use` moves the time of one on every build that
+/// uses the unit. The checks of the unit's contents read the copy, so what
+/// they pass is what is published.
 fn copy_unit(
     unit: &Path,
     profile: &Path,
@@ -411,13 +521,8 @@ fn copy_unit(
     hash: &std::ffi::OsStr,
     donor: &Donor,
 ) -> std::io::Result<()> {
-    #[cfg(unix)]
-    validate_build_script_pins(unit)?;
-    if let Some(path) = foreign_path_in_output(unit, donor) {
-        return Err(std::io::Error::other(format!(
-            "its build-script output names {path}"
-        )));
-    }
+    let fingerprint = unit.join("fingerprint");
+    let before = file_contents(&fingerprint)?;
     let final_path = profile.join("build").join(package).join(hash);
     let staging = profile.join(format!(
         ".{package}-{}{STAGING_SUFFIX}{}",
@@ -429,7 +534,20 @@ fn copy_unit(
         destination: &final_path,
         donor,
     };
-    let copied = copy_tree(unit, &staging, &links).and_then(|()| {
+    let mut read = Vec::new();
+    let copied = copy_tree(unit, &staging, &links, &mut read).and_then(|()| {
+        if file_contents(&fingerprint)? != before || !unchanged(&read, &fingerprint) {
+            return Err(std::io::Error::other(
+                "Cargo rebuilt it while it was copied",
+            ));
+        }
+        #[cfg(unix)]
+        validate_build_script_pins(&staging, &donor_pins(unit)?)?;
+        if let Some(path) = foreign_path_in_output(&staging, donor) {
+            return Err(std::io::Error::other(format!(
+                "its build-script output names {path}"
+            )));
+        }
         #[cfg(unix)]
         // The unit ends up at `build/<package>/<hash>` below the profile.
         retarget_launchers(&staging, profile, 3)?;
@@ -440,6 +558,43 @@ fn copy_unit(
         let _ = std::fs::remove_dir_all(&staging);
     }
     copied
+}
+
+/// The name and content of every file directly in `directory`, by name.
+fn file_contents(directory: &Path) -> std::io::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push((entry.file_name(), std::fs::read(entry.path())?));
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// Whether every file a copy read, other than those below `except`, still has
+/// the size and modification time it had then.
+fn unchanged(read: &[Read], except: &Path) -> bool {
+    read.iter()
+        .filter(|file| !file.path.starts_with(except))
+        .all(|file| {
+            std::fs::symlink_metadata(&file.path).is_ok_and(|metadata| {
+                metadata.len() == file.len
+                    && metadata
+                        .modified()
+                        .is_ok_and(|modified| modified == file.modified)
+            })
+        })
+}
+
+/// The pins of the profile that holds `unit`, `build/<package>/<hash>` below it.
+#[cfg(unix)]
+fn donor_pins(unit: &Path) -> std::io::Result<PathBuf> {
+    unit.ancestors()
+        .nth(3)
+        .map(|profile| profile.join(".mbx-build-script-shims"))
+        .ok_or_else(|| std::io::Error::other("build-script unit has no Cargo profile directory"))
 }
 
 /// The file in a profile directory that records where its profile was when
@@ -554,22 +709,16 @@ fn retarget_launchers(directory: &Path, profile: &Path, depth: usize) -> std::io
 }
 
 /// An older interrupted seed may already have left a donor's launcher
-/// without its pin. Do not copy that damage into another fresh unit.
+/// without its pin. Do not copy that damage into another fresh unit. `pins`
+/// is the donor profile's, which either launcher form names.
 #[cfg(unix)]
-fn validate_build_script_pins(unit: &Path) -> std::io::Result<()> {
+fn validate_build_script_pins(unit: &Path, pins: &Path) -> std::io::Result<()> {
     let out = unit.join("out");
     let entries = match std::fs::read_dir(&out) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    // The unit is `build/<package>/<hash>` below its profile, which holds the
-    // pins either launcher form names.
-    let pins = unit
-        .ancestors()
-        .nth(3)
-        .ok_or_else(|| std::io::Error::other("build-script unit has no Cargo profile directory"))?
-        .join(".mbx-build-script-shims");
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -742,9 +891,22 @@ struct Links<'a> {
     donor: &'a Donor,
 }
 
+/// A file as a copy read it: its size and modification time then.
+struct Read {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
 /// Copy a directory tree, keeping every file's modification time and leaving
-/// the source's access times as they were.
-fn copy_tree(source: &Path, destination: &Path, links: &Links) -> std::io::Result<()> {
+/// the source's access times as they were. Each file copied is added to
+/// `read` as the copy found it.
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    links: &Links,
+    read: &mut Vec<Read>,
+) -> std::io::Result<()> {
     std::fs::create_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
@@ -752,9 +914,15 @@ fn copy_tree(source: &Path, destination: &Path, links: &Links) -> std::io::Resul
         let to = destination.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            copy_tree(&from, &to, links)?;
+            copy_tree(&from, &to, links, read)?;
         } else if kind.is_file() {
-            copy_file(&from, &to, &entry.metadata()?)?;
+            let metadata = entry.metadata()?;
+            copy_file(&from, &to, &metadata)?;
+            read.push(Read {
+                path: from,
+                len: metadata.len(),
+                modified: metadata.modified()?,
+            });
         } else if kind.is_symlink() {
             copy_symlink(&from, &to, links)?;
         } else {
@@ -831,12 +999,29 @@ fn copy_file(from: &Path, to: &Path, metadata: &std::fs::Metadata) -> std::io::R
         return Ok(());
     }
     std::fs::copy(from, to)?;
-    let mut times = std::fs::FileTimes::new().set_modified(metadata.modified()?);
-    if let Ok(accessed) = metadata.accessed() {
+    let modified = metadata.modified()?;
+    let accessed = metadata.accessed().ok();
+    // A reflink, as APFS makes, keeps both times and reads no data, so most
+    // copies need neither time written: each write is a metadata transaction,
+    // and a seed copies thousands of files. Reading the times back is cheaper.
+    if let Some(accessed) = accessed
+        && std::fs::metadata(from)
+            .and_then(|now| now.accessed())
+            .is_ok_and(|now| now != accessed)
+    {
         // The copy read the source. Putting its access time back keeps this
         // copy from counting as a build using the donor's unit.
         let _ = std::fs::File::open(from)
             .and_then(|file| file.set_times(std::fs::FileTimes::new().set_accessed(accessed)));
+    }
+    let copied = std::fs::metadata(to)?;
+    if copied.modified()? == modified
+        && accessed.is_none_or(|accessed| copied.accessed().is_ok_and(|now| now == accessed))
+    {
+        return Ok(());
+    }
+    let mut times = std::fs::FileTimes::new().set_modified(modified);
+    if let Some(accessed) = accessed {
         times = times.set_accessed(accessed);
     }
     // `copy` carries the mode, so a copied read-only file needs a handle that
