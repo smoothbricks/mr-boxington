@@ -722,17 +722,16 @@ fn drawn_frame() -> Frame {
 }
 
 #[test]
-fn finished_lines_wait_and_reach_the_terminal_with_the_block_repainted() {
+fn finished_lines_wait_and_reach_the_terminal_with_the_next_frame() {
     let mut frame = drawn_frame();
-    // Nothing is erased until the replacement is ready to go out with it.
+    // Small bursts wait until the next frame so the panel does not blink.
     assert!(frame.write(b"warning: one\r\n").is_empty());
     assert!(frame.write(b"warning: two\r\n").is_empty());
     assert_eq!(
-        String::from_utf8(frame.present(true)).unwrap(),
+        String::from_utf8(frame.draw(b"", "block\r\nrows\r\n".into(), 2)).unwrap(),
         format!("{ERASE}warning: one\r\nwarning: two\r\nblock\r\nrows\r\n")
     );
     assert_eq!(frame.drawn, 2);
-    assert!(frame.present(true).is_empty(), "nothing left to repaint");
 }
 
 #[test]
@@ -744,7 +743,6 @@ fn partial_lines_are_shown_at_once_and_keep_the_block_away() {
         format!("{ERASE}held\r\nPassword: ")
     );
     assert_eq!(frame.drawn, 0);
-    assert!(frame.present(true).is_empty(), "no block to repaint");
 }
 
 #[test]
@@ -763,7 +761,6 @@ fn output_after_the_block_is_committed_passes_through_untouched() {
     let mut frame = drawn_frame();
     frame.commit();
     assert_eq!(frame.write(b"output\r\n"), b"output\r\n");
-    assert!(frame.present(true).is_empty());
 }
 
 #[test]
@@ -773,21 +770,23 @@ fn a_crlf_split_across_chunks_is_written_together() {
     assert!(frame.write(b"Finished\r").is_empty());
     assert!(frame.write(b"\n").is_empty());
     assert_eq!(
-        String::from_utf8(frame.present(true)).unwrap(),
+        String::from_utf8(frame.draw(b"", "block\r\nrows\r\n".into(), 2)).unwrap(),
         format!("{ERASE}Finished\r\nblock\r\nrows\r\n")
     );
 }
 
 #[test]
 fn a_crlf_split_across_reads_keeps_the_block_until_the_lf_arrives() {
+    let start = Instant::now();
     let mut frame = drawn_frame();
     assert!(frame.write(b"Finished\r").is_empty());
-    // The read ended between CR and LF: nothing is erased yet.
-    assert!(frame.present(true).is_empty());
+    // The read ended between CR and LF: the next frame waits for the LF.
+    assert!(frame.awaiting_lf(start));
     assert_eq!(frame.drawn, 2);
     assert!(frame.write(b"\n").is_empty());
+    assert!(!frame.awaiting_lf(start));
     assert_eq!(
-        String::from_utf8(frame.present(true)).unwrap(),
+        String::from_utf8(frame.draw(b"", "block\r\nrows\r\n".into(), 2)).unwrap(),
         format!("{ERASE}Finished\r\nblock\r\nrows\r\n")
     );
 }
@@ -796,7 +795,6 @@ fn a_crlf_split_across_reads_keeps_the_block_until_the_lf_arrives() {
 fn a_bare_carriage_return_is_shown_above_the_next_frame_not_overwritten_by_it() {
     let mut frame = drawn_frame();
     assert!(frame.write(b"progress\r").is_empty());
-    assert!(frame.present(true).is_empty());
     assert_eq!(
         String::from_utf8(frame.draw(b"", "next\r\n".into(), 1)).unwrap(),
         format!("{ERASE}progress\r\nnext\r\n")
@@ -823,11 +821,15 @@ fn the_lf_after_a_bare_cr_that_a_frame_already_ended_is_not_written_twice() {
     );
     // The child's LF arrives after the grace period, once the line has ended.
     assert!(frame.write(b"\n").is_empty());
-    assert!(frame.present(true).is_empty(), "no blank row");
+    assert_eq!(
+        String::from_utf8(frame.draw(b"", "next\r\n".into(), 1)).unwrap(),
+        "\r\x1b[1A\x1b[Jnext\r\n",
+        "no blank row"
+    );
     // Only one LF is owed; the next is ordinary output.
     assert!(frame.write(b"\n").is_empty());
     assert_eq!(
-        String::from_utf8(frame.present(true)).unwrap(),
+        String::from_utf8(frame.draw(b"", "next\r\n".into(), 1)).unwrap(),
         "\r\x1b[1A\x1b[J\nnext\r\n"
     );
 }
@@ -895,4 +897,304 @@ fn block_height_stays_within_half_the_terminal() {
     assert_eq!(block_height(30), 15);
     assert_eq!(block_height(42), 21);
     assert_eq!(block_height(200), 27);
+}
+
+#[test]
+fn passed_through_harness_output_is_not_amplified_by_per_chunk_panel_redraws() {
+    const LINES: usize = 100_000;
+    const LINE: &[u8] = b"TRAILING_HARNESS_OUTPUT\n";
+    // macOS/Unix PTYs typically deliver small (~1 KiB) chunks under load.
+    const CHUNK_SIZE: usize = 1024;
+    const STEP: Duration = Duration::from_micros(250);
+    assert_eq!(LINE.len(), 24);
+
+    let args = vec!["test".into(), "--test".into(), "custom".into()];
+    let mut renderer = Renderer::new(&args, Screen::with_output(Vec::new()), 110, 36);
+    let stats = AgentStats::default;
+    let start = Instant::now();
+    let mut now = start;
+
+    // Populate a realistic completed-build panel (compiled rows + mascot) and
+    // draw the initial live panel so we measure one panel's exact byte size.
+    for artifact in [
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/dep#dep@0.1.0","target":{"name":"dep"},"fresh":false}"#,
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/app#pretty-check@0.1.0","target":{"name":"pretty_check"},"fresh":false}"#,
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/app#pretty-check@0.1.0","target":{"name":"pretty-check"},"fresh":false}"#,
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/app#pretty-check@0.1.0","target":{"name":"custom"},"fresh":false}"#,
+        r#"{"reason":"build-finished","success":true}"#,
+    ] {
+        renderer
+            .feed_bytes(format!("{artifact}\r\n").as_bytes(), &stats)
+            .unwrap();
+    }
+    renderer.present(now, &stats).unwrap();
+    let panel_bytes = renderer.screen.output.len();
+    assert!(panel_bytes > 0, "initial panel should be drawn");
+
+    let harness_output = LINE.repeat(LINES);
+    let harness_bytes = harness_output.len();
+    for chunk in harness_output.chunks(CHUNK_SIZE) {
+        now += STEP;
+        renderer.feed_bytes(chunk, &stats).unwrap();
+        renderer.present(now, &stats).unwrap();
+    }
+    renderer.finish_stream().unwrap();
+    renderer.draw_summary(true, &stats).unwrap();
+
+    let output = &renderer.screen.output;
+    let total_written = output.len();
+    let elapsed = now.saturating_duration_since(start);
+    // Initial panel + one panel per elapsed frame interval + final summary.
+    let expected_frames = 1 + (elapsed.as_nanos() / FRAME_INTERVAL.as_nanos()) as usize + 1;
+    let ratio = total_written as f64 / harness_bytes as f64;
+    let max_ratio = 1.0 + (panel_bytes * expected_frames) as f64 / harness_bytes as f64;
+    let sync_begins = output
+        .windows(b"\x1b[?2026h".len())
+        .filter(|w| *w == b"\x1b[?2026h")
+        .count();
+    let sync_ends = output
+        .windows(b"\x1b[?2026l".len())
+        .filter(|w| *w == b"\x1b[?2026l")
+        .count();
+    assert_eq!(
+        sync_begins, sync_ends,
+        "DEC 2026 updates must stay balanced"
+    );
+    assert!(
+        ratio <= max_ratio && ratio <= 1.1,
+        "renderer wrote {total_written} bytes for {harness_bytes} harness bytes \
+         (ratio {ratio:.2}x, max {max_ratio:.3}x; one panel = {panel_bytes} bytes, \
+         {expected_frames} frames over {elapsed:?}, {sync_begins} sync updates)"
+    );
+    // Every harness line must survive in order.
+    let harness_lines = output.windows(LINE.len()).filter(|w| *w == LINE).count();
+    assert_eq!(
+        harness_lines, LINES,
+        "all harness output lines must survive"
+    );
+    println!(
+        "pretty amplification: {total_written} / {harness_bytes} bytes = {ratio:.4}x \
+         (max {max_ratio:.4}x; panel = {panel_bytes} bytes, {expected_frames} frames, \
+         {sync_begins} sync updates)"
+    );
+}
+
+#[test]
+fn mid_frame_burst_erases_panel_once_and_passes_through_until_next_frame() {
+    let mut frame = drawn_frame();
+    let burst = b"0123456789abcdef\n".repeat(HELD_LIMIT / 17 + 1);
+    let first = frame.write(&burst);
+    assert_eq!(first, [ERASE.as_bytes(), burst.as_slice()].concat());
+    assert_eq!(
+        frame.drawn, 0,
+        "panel stays off while mid-frame output streams"
+    );
+
+    // Subsequent mid-frame chunks pass straight through without erase or panel.
+    assert_eq!(frame.write(b"more output\n"), b"more output\n");
+    assert_eq!(frame.drawn, 0);
+
+    // At the next frame, the panel returns below all output that passed through.
+    assert_eq!(
+        String::from_utf8(frame.draw(b"", "next\r\n".into(), 1)).unwrap(),
+        "next\r\n"
+    );
+    assert_eq!(frame.drawn, 1);
+}
+
+#[test]
+fn passed_through_trailing_cr_waits_for_lf_or_terminates_before_next_frame() {
+    let start = Instant::now();
+    let mut frame = Frame::default();
+    assert_eq!(frame.write(b"50%\r"), b"50%\r");
+    assert!(frame.awaiting_lf(start));
+    assert_eq!(frame.write(b"\n"), b"\n");
+    assert!(!frame.awaiting_lf(start));
+
+    // A bare CR that never gets an LF terminates with LF before the next panel.
+    assert_eq!(frame.write(b"60%\r"), b"60%\r");
+    assert!(frame.awaiting_lf(start));
+    assert!(!frame.awaiting_lf(start + CR_GRACE));
+    assert_eq!(
+        String::from_utf8(frame.draw(b"", "panel\r\n".into(), 1)).unwrap(),
+        "\npanel\r\n"
+    );
+    // A late LF after the frame already ended the bare CR is swallowed.
+    assert!(frame.write(b"\n").is_empty());
+}
+
+#[test]
+fn state_change_is_drawn_within_one_frame_interval_without_early_redraws() {
+    let args = vec!["test".into()];
+    let mut renderer = Renderer::new(&args, Screen::with_output(Vec::new()), 110, 36);
+    let stats = AgentStats::default;
+    let start = Instant::now();
+
+    renderer
+        .feed_bytes(
+            b"{\"reason\":\"build-finished\",\"success\":true}\r\n",
+            &stats,
+        )
+        .unwrap();
+    renderer.present(start, &stats).unwrap();
+    let after_initial = renderer.screen.output.len();
+    assert!(after_initial > 0);
+
+    // Mid-frame state change + incomplete trailing line: no redraw before FRAME_INTERVAL.
+    let mid = start + FRAME_INTERVAL / 2;
+    renderer
+        .feed_bytes(b"running 2 tests\r\ntest alpha ... ok\r\npartial", &stats)
+        .unwrap();
+    renderer.present(mid, &stats).unwrap();
+    assert_eq!(
+        renderer.screen.output.len(),
+        after_initial,
+        "panel must not redraw before the frame interval elapses"
+    );
+
+    // At one frame interval, the updated state is drawn even while an unrelated
+    // incomplete line sits in decoder.pending.
+    let next = start + FRAME_INTERVAL;
+    renderer.present(next, &stats).unwrap();
+    let tail = strip_ansi(&String::from_utf8_lossy(
+        &renderer.screen.output[after_initial..],
+    ));
+    assert!(
+        tail.contains("Tests (1/2)") && tail.contains("alpha"),
+        "expected updated test state at next frame: {tail}"
+    );
+}
+
+#[test]
+fn child_line_split_across_a_frame_boundary_reaches_the_terminal_whole_above_the_next_panel() {
+    let args = vec!["test".into(), "--test".into(), "custom".into()];
+    let mut renderer = Renderer::new(&args, Screen::with_output(Vec::new()), 110, 36);
+    let stats = AgentStats::default;
+    let start = Instant::now();
+
+    renderer
+        .feed_bytes(
+            b"{\"reason\":\"build-finished\",\"success\":true}\r\n",
+            &stats,
+        )
+        .unwrap();
+    renderer.present(start, &stats).unwrap();
+    let after_initial = renderer.screen.output.len();
+    assert!(after_initial > 0);
+
+    // Chunk 1 delivers a finished line plus the first half of the next line.
+    // Then the frame interval elapses and the panel draws while the first half
+    // is still in decoder.pending.
+    let frame1 = start + FRAME_INTERVAL;
+    renderer
+        .feed_bytes(b"before-line\nfirst-half ", &stats)
+        .unwrap();
+    renderer.present(frame1, &stats).unwrap();
+    let after_frame1 = renderer.screen.output.len();
+    assert!(
+        after_frame1 > after_initial,
+        "panel should draw at frame1 even while an incomplete line sits in decoder.pending"
+    );
+
+    let frame1_bytes = &renderer.screen.output[after_initial..after_frame1];
+    let frame1_text = strip_ansi(&String::from_utf8_lossy(frame1_bytes));
+    let before_pos = frame1_text
+        .find("before-line\n")
+        .expect("before-line should be emitted at frame1");
+    let frame1_panel_pos = frame1_text
+        .find("Build / cache")
+        .expect("frame1 should draw the panel");
+    assert!(
+        before_pos < frame1_panel_pos,
+        "before-line must appear above the frame1 panel"
+    );
+    assert!(
+        !frame1_bytes
+            .windows(b"first-half".len())
+            .any(|w| w == b"first-half"),
+        "incomplete first half must not leak into frame1 before its LF arrives"
+    );
+
+    // Chunk 2 arrives mid-frame with the rest of the split line and a following
+    // line. Neither should trigger an early redraw before frame2.
+    let mid = frame1 + FRAME_INTERVAL / 2;
+    renderer
+        .feed_bytes(b"second-half\nafter-line\n", &stats)
+        .unwrap();
+    renderer.present(mid, &stats).unwrap();
+    assert_eq!(
+        renderer.screen.output.len(),
+        after_frame1,
+        "completed line should wait for the next frame rather than repainting early"
+    );
+
+    // At frame2, the previous panel is erased, the reassembled line and the
+    // following line go out whole and in order, and the new panel sits below.
+    let frame2 = frame1 + FRAME_INTERVAL;
+    renderer.present(frame2, &stats).unwrap();
+    let frame2_bytes = &renderer.screen.output[after_frame1..];
+    assert!(
+        frame2_bytes.starts_with(b"\x1b[?2026h\r\x1b["),
+        "frame2 must begin with a synchronized erase of the frame1 panel"
+    );
+
+    let whole_line = b"first-half second-half\n";
+    let erase_end = frame2_bytes
+        .windows(b"\x1b[J".len())
+        .position(|w| w == b"\x1b[J")
+        .map(|pos| pos + b"\x1b[J".len())
+        .expect("frame2 must erase the frame1 panel before writing held output");
+    let whole_pos = frame2_bytes
+        .windows(whole_line.len())
+        .position(|w| w == whole_line)
+        .expect("split child line must reach the terminal whole, unbroken by panel bytes");
+    let after_pos = frame2_bytes
+        .windows(b"after-line\n".len())
+        .position(|w| w == b"after-line\n")
+        .expect("following line must appear in frame2");
+    let frame2_panel_pos = frame2_bytes
+        .windows(b"Build / cache".len())
+        .position(|w| w == b"Build / cache")
+        .expect("frame2 must redraw the panel below the output");
+
+    assert_eq!(
+        whole_pos, erase_end,
+        "reassembled line must immediately follow the panel erase with no stray bytes"
+    );
+    assert_eq!(
+        after_pos,
+        whole_pos + whole_line.len(),
+        "following line must immediately follow the reassembled line in order"
+    );
+    assert!(
+        after_pos + b"after-line\n".len() < frame2_panel_pos,
+        "frame2 panel must be drawn below the child output"
+    );
+
+    // Across the entire transcript, the first half appears exactly once, only as
+    // part of the whole line, and DEC 2026 synchronized updates stay balanced.
+    let output = &renderer.screen.output;
+    assert_eq!(
+        output
+            .windows(b"first-half".len())
+            .filter(|w| *w == b"first-half")
+            .count(),
+        1
+    );
+    assert_eq!(
+        output
+            .windows(whole_line.len())
+            .filter(|w| *w == whole_line)
+            .count(),
+        1
+    );
+    let sync_begins = output
+        .windows(b"\x1b[?2026h".len())
+        .filter(|w| *w == b"\x1b[?2026h")
+        .count();
+    let sync_ends = output
+        .windows(b"\x1b[?2026l".len())
+        .filter(|w| *w == b"\x1b[?2026l")
+        .count();
+    assert_eq!(sync_begins, sync_ends);
 }
