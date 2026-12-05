@@ -196,6 +196,9 @@ pub(super) struct Event {
     overtook_logged: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overtook: Option<Vec<Overtake>>,
+    /// The process that granted this admission on the waiter's behalf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    granted_by: Option<u32>,
 }
 
 impl Event {
@@ -243,6 +246,7 @@ impl Event {
             overtook_total: None,
             overtook_logged: None,
             overtook: None,
+            granted_by: None,
         }
     }
 }
@@ -306,12 +310,14 @@ impl Pool {
         live: &[Lease],
         decision: AdmissionDecision,
         mut trace: Trace,
+        granted_by: Option<u32>,
         events: &mut Vec<Event>,
     ) {
         if !self.events {
             return;
         }
         let mut event = Event::new(self, "admitted", request);
+        event.granted_by = granted_by;
         event.rule = Some(
             match decision {
                 AdmissionDecision::Ordered => "ordered",
@@ -504,6 +510,8 @@ fn counts_text(counts: &BTreeMap<String, u64>) -> String {
 
 impl Summary {
     pub(super) fn read(dir: &Path) -> Self {
+        #[cfg(test)]
+        REPORT_SUMMARY_READS.with(|reads| reads.set(reads.get() + 1));
         let mut summary = Self::default();
         for filename in [PREVIOUS, FILE] {
             let Ok(file) = File::open(dir.join(filename)) else {
@@ -656,13 +664,14 @@ mod tests {
         trace: Trace,
     ) {
         let mut pending = Vec::new();
-        pool.admitted_event(request, live, decision, trace, &mut pending);
+        pool.admitted_event(request, live, decision, trace, None, &mut pending);
         pool.write_decisions(pending);
     }
 
     fn scan_logged(pool: &Pool, directory: &Path) -> Result<Vec<Waiting>> {
         let mut pending = Vec::new();
-        let result = scan_waiters_logged(directory, Some(pool), &mut pending);
+        let result = scan_waiters_logged(directory, Some(pool), &mut pending)
+            .map(|records| records.into_iter().map(|(_, record)| record).collect());
         pool.write_decisions(pending);
         result
     }
@@ -848,7 +857,10 @@ mod tests {
         for scope in ["global", "domain"] {
             let slack = waiter.slack.iter().find(|s| s.scope == scope).unwrap();
             assert_eq!(slack.dimensions["cpu"], 12);
-            assert_eq!(slack.dimensions["memory_bytes"], 10 * MEMORY_QUANTUM + 2);
+            // The older request starts only once a 54-core lease completes,
+            // which frees 54 permits of memory: the cross-axis bound is exact
+            // where the quantized subset sum gave up its rounding.
+            assert_eq!(slack.dimensions["memory_bytes"], 12 * MEMORY_QUANTUM);
         }
         assert_eq!(
             waiter
@@ -962,7 +974,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut pool = pool(dir.path(), 4);
             let held = pool.try_admit(3, None).unwrap().unwrap();
-            let mut state = AdmissionState::new(100);
+            let mut state = AdmissionState::new(100, true);
             let resources = Resources {
                 cpu: 2,
                 memory_bytes: 2 * MEMORY_QUANTUM,
@@ -1313,7 +1325,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut pool = pool(dir.path(), 4);
         let held = pool.try_admit(3, None).unwrap().unwrap();
-        let mut state = AdmissionState::new(100);
+        let mut state = AdmissionState::new(100, true);
         let resources = Resources {
             cpu: 1,
             memory_bytes: 2 * MEMORY_QUANTUM,
@@ -1449,7 +1461,7 @@ mod tests {
         let mut pool = pool(dir.path(), 4);
         pool.events = false;
         let held = pool.try_admit(3, None).unwrap().unwrap();
-        let mut state = AdmissionState::new(0);
+        let mut state = AdmissionState::new(0, true);
         let mut pending = Vec::new();
         let resources = Resources {
             cpu: 2,
@@ -1464,7 +1476,10 @@ mod tests {
         assert!(entry.record.is_none());
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&entry._guard.path).unwrap()).unwrap();
-        assert!(value.get("pid").is_none());
+        // The live activity route reports each pending waiter's pid, so the
+        // record carries it whether or not decision events are kept; only
+        // the event-history fields stay out.
+        assert_eq!(value["pid"], std::process::id());
         assert!(value.get("first_arrival_ms").is_none());
         pool.available_memory = || Some(crate::util::Available::host(0));
         assert!(

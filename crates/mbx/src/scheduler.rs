@@ -15,7 +15,12 @@
 //! releases those locks when their holder dies, so a killed shim can never
 //! leak capacity; a lease whose lock can be taken is stale and is reclaimed
 //! by the next admission scan. Admission itself serializes on one registrar
-//! lock, held only long enough to scan and grant.
+//! lock, held only long enough to scan and grant. Whoever holds it grants
+//! every queued request the ordering rule admits, in ticket order, not only
+//! its own: a granted waiter's queue record becomes its lease, renamed into
+//! the leases directory under the lock its holder already keeps, and the
+//! holder finds it when a lease-directory notification wakes it. It starts as
+//! soon as any participant sees room for it.
 //!
 //! CPU cores and predicted memory bytes are independent budgets. A request
 //! must fit both, with an empty-scope exception on each dimension so oversize
@@ -49,6 +54,8 @@ mod accuracy;
 mod decisions;
 #[path = "scheduler_memory.rs"]
 mod memory;
+#[path = "scheduler_wait.rs"]
+mod wait;
 
 use crate::config::{Config, SchedulerPriority};
 use eyre::{Context, Result};
@@ -86,6 +93,8 @@ const POOL_LOCK: &str = "pool.lock";
 /// Stamp a waiting normal-priority build touches so low-priority builds yield.
 const PRIORITY_WAIT_STAMP: &str = "priority-wait";
 const PRIORITY_DOMAINS_DIR: &str = "priority-domains";
+/// Stamp every admission pass touches: something is serving the queue.
+const SERVED_STAMP: &str = "served";
 /// Ledger of peak compiler RSS by crate name.
 const LEDGER_FILE: &str = "memory.json";
 /// Lock serializing ledger updates.
@@ -189,40 +198,15 @@ const UNMEASURED_TEST_WEIGHT: u64 = 2;
 const TEST_HISTORY_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// Most test names retained for one nextest binary.
 const MAX_TEST_HISTORY_ENTRIES: usize = 16_384;
-/// First delay after a refused admission.
-const POLL_INITIAL: Duration = Duration::from_millis(2);
-/// Longest delay between admission attempts.
-///
-/// A permit is released the instant its compiler exits and nothing wakes the
-/// waiters, so this bounds how long a core sits idle with work queued for
-/// it. Kept short for that reason: one attempt is a readdir and a handful of
-/// `try_lock`s, which even a full pool of waiters can afford at this rate.
-///
-/// Waking waiters on the release itself -- watching the leases directory, so
-/// the wait ends when a lease disappears -- was built and measured and did
-/// not pay, so it is deliberately not here. The reason is not that the win
-/// was small enough to lose in the noise: this interval is not what a waiter
-/// is waiting on. Waiters poll at independent jittered phases, so a released
-/// permit is found by whichever of them wakes first, and the more waiters
-/// there are the sooner that is.
-///
-/// Measured on hk, which is the shape that makes this look worst -- one
-/// build, permits deliberately scarce so the pool really is the constraint:
-///
-/// - at the default permit count, the whole build spends 0.2 s waiting for
-///   permits across ten admissions, so nothing here is worth reaching for;
-/// - at two permits, where admissions wait 1100 s in aggregate, cutting this
-///   interval by twelve and a half times -- to 2 ms, past what any wake could
-///   save -- moved the build from 62.5 s to 63.0 s, and the aggregate wait
-///   from 1105 s to 1073 s. Both are inside the run-to-run spread.
-///
-/// What that aggregate wait is, then, is capacity that genuinely was not
-/// free. No mechanism for noticing sooner can return it.
-const POLL_MAX: Duration = Duration::from_millis(25);
 /// How recently the stamp must have been touched to hold low priority back.
 const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 /// How often one waiter refreshes that stamp, well inside its freshness.
 const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
+/// How recently an admission pass must have run for a queued request to
+/// leave the registrar to whoever holds it rather than wait to hold it.
+const SERVED_FRESHNESS: Duration = Duration::from_secs(1);
+/// Periodic waiters share a scan for two seconds; lease events bypass this.
+const RECHECK_FRESHNESS: Duration = Duration::from_secs(2);
 /// How long one compilation waits before saying so in the debug log.
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
 /// How long the available-memory gate may defer one compilation.
@@ -583,12 +567,39 @@ struct Waiting {
     domain_cpu_cap: Option<u64>,
     bytes_per_permit: u64,
     build: Option<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cgroups: Option<Vec<String>>,
+    /// What another registrar holder needs to grant this request on its
+    /// holder's behalf. Absent from versions that admit only themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<Handoff>,
+}
+
+/// What any registrar holder needs to admit a queued request on its holder's
+/// behalf: the global budget its holder judges itself against before a
+/// low-priority yield, and the available-memory gate it is still subject to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Handoff {
+    budget: Resources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate: Option<Gate>,
+}
+
+/// Predicted bytes the available-memory gate compares, until its deadline on
+/// the pool clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Gate {
+    bytes: u64,
+    until_ms: u64,
 }
 
 struct QueueEntry {
     record: Option<Waiting>,
     ticket: u64,
     serialized_record: Vec<u8>,
+    /// The charge the published record asks for, which is what a pass grants.
+    resources: Resources,
+    weight: u64,
     _guard: Permit,
 }
 
@@ -619,15 +630,25 @@ impl Drop for QueueEntry {
 struct AdmissionState {
     queued: Option<QueueEntry>,
     first_arrival_ms: u64,
+    /// When the available-memory gate stops applying, on the pool clock.
+    gate_until_ms: u64,
     last_gate: Option<&'static str>,
+    /// The charge a pass granted this request, once it has claimed it.
+    claimed: Option<(Resources, u64)>,
+    /// A timeout may share a recent admission pass; a lease event must not.
+    periodic: bool,
 }
 
 impl AdmissionState {
-    fn new(first_arrival_ms: u64) -> Self {
+    fn new(now_ms: u64, events: bool) -> Self {
         Self {
             queued: None,
-            first_arrival_ms,
+            first_arrival_ms: if events { now_ms } else { 0 },
+            gate_until_ms: now_ms
+                .saturating_add(u64::try_from(GATE_DEADLINE.as_millis()).unwrap_or(u64::MAX)),
             last_gate: None,
+            claimed: None,
+            periodic: false,
         }
     }
 }
@@ -708,6 +729,50 @@ impl Waiting {
     }
 }
 
+/// A low-priority budget while normal-priority work waits: a quarter of each
+/// axis stays free for that work.
+///
+/// Never the whole axis. A reserve equal to the capacity -- which a
+/// single-permit machine would otherwise get -- stops a low-priority build
+/// admitting through the ordinary path at all, leaving the oversized-demand
+/// escape as the only way it ever runs, and that one hands over the entire
+/// machine at once. Yielding a quarter must not become yielding everything
+/// and then taking everything.
+fn yielded(budget: Resources, yielding: bool) -> Resources {
+    let keep = |total: u64| {
+        if yielding {
+            total - (total / 4).max(1).min(total.saturating_sub(1))
+        } else {
+            total
+        }
+    };
+    Resources {
+        cpu: keep(budget.cpu),
+        memory_bytes: keep(budget.memory_bytes),
+    }
+}
+
+impl From<&Waiting> for Lease {
+    /// The lease a granted request holds: the charge and identity its record
+    /// asked for.
+    fn from(record: &Waiting) -> Self {
+        Self {
+            version: LEASE_VERSION,
+            name: record.name.clone(),
+            mode_key: record.mode_key.clone(),
+            weight: record.weight,
+            cpu: record.cpu,
+            memory_bytes: record.memory_bytes,
+            priority: record.priority.clone(),
+            build_id: record.build.as_ref().map(|(id, _)| id.clone()),
+            domain: Some(record.domain.clone()),
+            cgroups: record.cgroups.clone(),
+            written: Some(crate::util::Stamp::now()),
+            bytes_per_permit: record.bytes_per_permit,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Plan {
     resources: Resources,
@@ -735,13 +800,72 @@ fn can_pass_waiters(capacity: u64, live: &[u64], older: &[u64], weight: u64) -> 
 /// Protect every older prefix against every possible completion subset.
 #[cfg(test)]
 fn can_pass_quantized(capacity: u64, live: &[u64], older: &[u64], charge: u64, unit: u64) -> bool {
-    pass_quantized(capacity, live, older, charge, unit, |_, _| {})
+    pass_quantized(
+        capacity,
+        live,
+        older,
+        &vec![0; older.len()],
+        charge,
+        unit,
+        |_, _| {},
+    )
 }
 
+/// Per prefix of `heads`, a lower bound on how much of one axis completes
+/// before that prefix of older requests can start, from what it waits for on
+/// the other axis.
+///
+/// A prefix short of room on `other` starts only once completions free the
+/// shortfall. No set of completions frees it with fewer than
+/// `ceil(shortfall / largest)` holders of that axis, `largest` being the
+/// biggest such hold among the live leases and the older requests admitted
+/// before the prefix, and each of those frees at least the smallest `this`
+/// charge any holder of `other` carries. Every completion set that lets the
+/// prefix start frees its `other` shortfall, so it frees at least that much
+/// of `this` too.
+fn freed_alongside(
+    capacity: u64,
+    live: &[Resources],
+    heads: &[Resources],
+    other: fn(&Resources) -> u64,
+    this: fn(&Resources) -> u64,
+) -> Vec<u64> {
+    let free = capacity.saturating_sub(live.iter().map(other).fold(0, u64::saturating_add));
+    let mut largest = 0;
+    let mut smallest = u64::MAX;
+    let hold = |item: &Resources, largest: &mut u64, smallest: &mut u64| {
+        if other(item) > 0 {
+            *largest = (*largest).max(other(item));
+            *smallest = (*smallest).min(this(item));
+        }
+    };
+    for item in live {
+        hold(item, &mut largest, &mut smallest);
+    }
+    let mut prefix = 0_u64;
+    heads
+        .iter()
+        .map(|head| {
+            prefix = prefix.saturating_add(other(head));
+            let shortfall = prefix.saturating_sub(free);
+            let freed = if shortfall == 0 || largest == 0 {
+                0
+            } else {
+                shortfall.div_ceil(largest).saturating_mul(smallest)
+            };
+            hold(head, &mut largest, &mut smallest);
+            freed
+        })
+        .collect()
+}
+
+/// `freed[index]` bounds from below what completes on this axis before the
+/// older prefix ending at `index` can start; see `freed_alongside`.
 fn pass_quantized(
     capacity: u64,
     live: &[u64],
     older: &[u64],
+    freed: &[u64],
     charge: u64,
     unit: u64,
     mut record: impl FnMut(usize, u64),
@@ -816,6 +940,9 @@ fn pass_quantized(
             };
             slack
         };
+        // The room the prefix finds once its other axis lets it start: the
+        // completions it waits for there free at least `freed` here too.
+        let slack = slack.max(free.saturating_add(freed[index]).saturating_sub(prefix));
         record(index, slack);
         if charge > slack {
             return false;
@@ -1057,17 +1184,42 @@ fn admission_decision_traced<'a>(
         // Subsets sufficient on both axes are a subset of those sufficient
         // on either one. Independent minima are therefore no larger than
         // the joint minimum; requiring both independent slack bounds is safe.
-        pass_quantized(budget.cpu, &cpus, &head_cpus, charge.cpu, 1, |i, slack| {
-            if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
-                trace
-                    .borrow_mut()
-                    .slack(tickets[i], scope, budget, "cpu", slack);
-            }
-        }) && (budget.memory_bytes == 0
+        // The same containment gives each axis a second bound: a completion
+        // set that lets an older prefix start also frees the other axis's
+        // shortfall, and with it at least `freed_alongside` of this one.
+        let cores_freed = if budget.memory_bytes == 0 {
+            vec![0; heads.len()]
+        } else {
+            freed_alongside(
+                budget.memory_bytes,
+                &live,
+                &heads,
+                |r| r.memory_bytes,
+                |r| r.cpu,
+            )
+        };
+        let memory_freed =
+            freed_alongside(budget.cpu, &live, &heads, |r| r.cpu, |r| r.memory_bytes);
+        pass_quantized(
+            budget.cpu,
+            &cpus,
+            &head_cpus,
+            &cores_freed,
+            charge.cpu,
+            1,
+            |i, slack| {
+                if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
+                    trace
+                        .borrow_mut()
+                        .slack(tickets[i], scope, budget, "cpu", slack);
+                }
+            },
+        ) && (budget.memory_bytes == 0
             || pass_quantized(
                 budget.memory_bytes,
                 &memory,
                 &head_memory,
+                &memory_freed,
                 charge.memory_bytes,
                 MEMORY_QUANTUM,
                 |i, slack| {
@@ -1158,6 +1310,7 @@ fn admission_decision_traced<'a>(
             capacity,
             &weights,
             &heads,
+            &vec![0; heads.len()],
             weight_in_units(request.weight, request.bytes_per_permit, unit),
             1,
             |i, slack| {
@@ -1207,6 +1360,185 @@ fn admission_decision_traced<'a>(
         }
     }
     AdmissionDecision::Passing
+}
+
+/// Who one grant of an admission pass went to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grantee {
+    /// The queued record at this index, admitted on its holder's behalf.
+    Queued(usize),
+    /// The request of the process running the pass.
+    Request,
+}
+
+struct PassGrant {
+    grantee: Grantee,
+    decision: AdmissionDecision,
+    /// How many of the pass's leases were live when this grant was decided;
+    /// the grant's own lease is the next one.
+    live_before: usize,
+    trace: Option<decisions::Trace>,
+}
+
+#[derive(Clone, Copy)]
+struct MemoryGate<'a> {
+    available: &'a crate::util::Available,
+    dir: &'a Path,
+    contains: CgroupContains,
+}
+
+impl MemoryGate<'_> {
+    fn blocks(self, live: &[Lease], needed: u64) -> bool {
+        !live.is_empty()
+            && self.available.bytes < needed
+            && holds_short_memory(
+                self.dir,
+                live,
+                self.available.short_of(needed).as_deref(),
+                self.contains,
+            )
+    }
+}
+
+/// What an admission pass reads besides the leases and the queue.
+#[derive(Clone, Copy)]
+struct PassContext<'a> {
+    now_ms: u64,
+    /// A normal-priority request is waiting, so low-priority budgets yield.
+    normal_waiting: bool,
+    /// The reading every request's available-memory gate compares.
+    available_memory: Option<MemoryGate<'a>>,
+    /// Pressure recovery or resuming suspended work spaces admissions out:
+    /// the pass grants one request at most.
+    single: bool,
+}
+
+/// One admission pass, as `admission_pass` judged it.
+struct Pass {
+    /// The leases before the pass, then one per grant in grant order.
+    live: Vec<Lease>,
+    /// The queue as judged: a record the pass may grant carries the budget
+    /// its holder would judge itself against now.
+    queue: Vec<Waiting>,
+    /// The caller's request, judged the same way.
+    request: Waiting,
+    grants: Vec<PassGrant>,
+}
+
+/// One admission pass: every request the ordered/passing rule admits, in
+/// ticket order, judged against the live leases and the grants this pass made
+/// before it.
+///
+/// The rule is `admission_decision_traced`'s; the pass decides who applies
+/// it. A queued request is admitted as soon as any participant sees room for
+/// it, not when its own process next wins the registrar, so a younger request
+/// waits only behind an older one the rule protects -- one that does not fit
+/// yet -- never behind one that fits and has not polled. A record the pass
+/// may not grant on its holder's behalf stays queued as published, and order
+/// binds it exactly as before: one from another memory domain, whose pressure
+/// this process does not see, or from a version that admits only itself.
+fn admission_pass(
+    live: Vec<Lease>,
+    queue: &[Waiting],
+    request: Waiting,
+    handoff: Handoff,
+    context: PassContext<'_>,
+    trace: bool,
+) -> Pass {
+    // A record as its holder would judge itself right now.
+    let judge = |record: &Waiting, handoff: Handoff| {
+        let budget = yielded(
+            handoff.budget,
+            context.normal_waiting && record.priority == "low",
+        );
+        let record = Waiting {
+            global_capacity: Some(budget.cpu),
+            cpu_cap: Some(budget.cpu),
+            mem_cap: Some(budget.memory_bytes),
+            handoff: Some(handoff),
+            ..record.clone()
+        };
+        (record, budget.cpu)
+    };
+    let (request, request_capacity) = judge(&request, handoff);
+    // The caller's own published record, when it has one, is superseded by
+    // its request.
+    let mut waiting: Vec<bool> = queue
+        .iter()
+        .map(|record| record.ticket != request.ticket)
+        .collect();
+    let mut request_waiting = true;
+    let mut order = vec![(request.ticket, Grantee::Request, request_capacity)];
+    let queue: Vec<Waiting> = queue
+        .iter()
+        .enumerate()
+        .map(|(index, record)| match record.handoff {
+            Some(handoff) if waiting[index] && record.domain == request.domain => {
+                let (record, capacity) = judge(record, handoff);
+                order.push((record.ticket, Grantee::Queued(index), capacity));
+                record
+            }
+            _ => record.clone(),
+        })
+        .collect();
+    order.sort_unstable_by_key(|(ticket, _, _)| *ticket);
+    let mut live = live;
+    let mut grants = Vec::new();
+    for (_, grantee, capacity) in order {
+        if context.single && !grants.is_empty() {
+            break;
+        }
+        let record = match grantee {
+            Grantee::Queued(index) => &queue[index],
+            Grantee::Request => &request,
+        };
+        let gated = record
+            .handoff
+            .and_then(|handoff| handoff.gate)
+            .is_some_and(|gate| {
+                context.now_ms < gate.until_ms
+                    && context
+                        .available_memory
+                        .is_some_and(|memory| memory.blocks(&live, gate.bytes))
+            });
+        if gated {
+            continue;
+        }
+        let others = || {
+            queue
+                .iter()
+                .zip(&waiting)
+                .filter_map(|(other, waiting)| waiting.then_some(other))
+                .chain(request_waiting.then_some(&request))
+        };
+        let decision = admission_decision_traced(capacity, &live, others(), record, None);
+        if decision == AdmissionDecision::Waiting {
+            continue;
+        }
+        // Tracing observes the very same predicates; only grants are logged.
+        let trace = trace.then(|| {
+            let trace = std::cell::RefCell::new(decisions::Trace::default());
+            admission_decision_traced(capacity, &live, others(), record, Some(&trace));
+            trace.into_inner()
+        });
+        grants.push(PassGrant {
+            grantee,
+            decision,
+            live_before: live.len(),
+            trace,
+        });
+        live.push(Lease::from(record));
+        match grantee {
+            Grantee::Queued(index) => waiting[index] = false,
+            Grantee::Request => request_waiting = false,
+        }
+    }
+    Pass {
+        live,
+        queue,
+        request,
+        grants,
+    }
 }
 
 /// What one finished compilation leaves in its flight file: the prediction
@@ -1484,6 +1816,8 @@ pub(crate) fn flight(adapter: &'static str, invocation: &str, label: &str) -> Op
     }
 }
 
+/// First delay between checks of another build's flight lock.
+const FLIGHT_POLL_INITIAL: Duration = Duration::from_millis(2);
 const FLIGHT_POLL_MAX: Duration = Duration::from_millis(100);
 const FLIGHT_WAIT_MIN: Duration = Duration::from_secs(10 * 60);
 
@@ -1556,7 +1890,7 @@ fn flight_at_inner(
             .unwrap_or_else(|| flight_wait_limit(previous.as_deref()));
         crate::session::report_shim_debug(&format!("waiting for flight {adapter}-{invocation}"));
         on_wait();
-        let mut delay = POLL_INITIAL;
+        let mut delay = FLIGHT_POLL_INITIAL;
         let mut notified = false;
         loop {
             let elapsed = started.elapsed();
@@ -1742,6 +2076,9 @@ pub(crate) struct Pool {
     clock: fn() -> u64,
     /// Source of the counter in lease names, injectable for tests.
     lease_nonce: fn() -> u64,
+    /// Timed recheck interval override, injectable for tests.
+    #[cfg(test)]
+    recheck: Option<Duration>,
 }
 
 /// The pool this process schedules against, or `None` when scheduling is off.
@@ -2071,12 +2408,18 @@ impl Pool {
             legacy_local_ceiling(domain.cpu, self.bytes_per_permit, local_cpus, local_memory);
     }
 
+    /// The configured global budget, before any low-priority yield.
+    fn budget(&self) -> Resources {
+        Resources {
+            cpu: self.capacity,
+            memory_bytes: self.memory_capacity,
+        }
+    }
+
+    #[cfg(test)]
     fn effective_budget(&self) -> Resources {
         self.priority_budget(
-            Resources {
-                cpu: self.capacity,
-                memory_bytes: self.memory_capacity,
-            },
+            self.budget(),
             self.priority == SchedulerPriority::Low && self.priority_wait_is_fresh(),
         )
     }
@@ -2135,6 +2478,8 @@ impl Pool {
             cgroup_contains,
             clock: crate::pressure::now_ms,
             lease_nonce: next_lease_nonce,
+            #[cfg(test)]
+            recheck: None,
         }
     }
 
@@ -2232,6 +2577,14 @@ impl Pool {
         })
     }
 
+    fn new_wait(&self) -> wait::Wait {
+        #[cfg(test)]
+        if let Some(recheck) = self.recheck {
+            return wait::Wait::with_recheck(&self.dir, recheck);
+        }
+        wait::Wait::new(&self.dir)
+    }
+
     /// Wait for capacity to run one real compilation.
     ///
     /// `None` means the pool could not be used and the compilation should run
@@ -2259,14 +2612,14 @@ impl Pool {
         let _phase = crate::phase_timing::phase("permit_wait");
         demand.observation.set(None);
         let started = Instant::now();
-        let mut state = AdmissionState::new(if self.events { (self.clock)() } else { 0 });
-        let mut delay = POLL_INITIAL;
+        let mut state = AdmissionState::new((self.clock)(), self.events);
+        let mut wake: Option<wait::Wait> = None;
         let mut stamped: Option<Instant> = None;
         let mut complained = false;
         let mut ledger_cache = None;
         loop {
-            // Polls run every 2 to 25 ms. Reuse the plan until history reloads;
-            // its calibration features remain paired with the cached charge.
+            // Reuse the plan until history reloads; its calibration features
+            // remain paired with the cached charge.
             let Plan {
                 resources,
                 weight,
@@ -2279,6 +2632,9 @@ impl Pool {
             let gate = predicted.filter(|_| started.elapsed() < GATE_DEADLINE);
             match self.try_admit_state(resources, weight, gate, &mut state, Some(demand)) {
                 Ok(Some(permit)) => {
+                    // A pass grants the record this request last published,
+                    // which a reloaded plan may since have changed.
+                    let (resources, weight) = state.claimed.take().unwrap_or((resources, weight));
                     demand.observation.set(Some(accuracy::Admission {
                         weight,
                         resources,
@@ -2321,8 +2677,13 @@ impl Pool {
                     resources.cpu, resources.memory_bytes, demand.name
                 );
             }
-            std::thread::sleep(jittered(delay));
-            delay = (delay * 2).min(POLL_MAX);
+            if let Some(wake) = &mut wake {
+                state.periodic = wake.pause();
+            } else {
+                // Register before the next scan, so a release between the
+                // refused attempt and registration cannot be lost.
+                wake = Some(self.new_wait());
+            }
         }
     }
 
@@ -2452,7 +2813,7 @@ impl Pool {
             let waiting = if waiters.is_dir() {
                 scan_waiters_logged(&waiters, Some(self), &mut events)?
                     .iter()
-                    .map(|waiter| waiter.resources().cpu)
+                    .map(|waiter| waiter.1.resources().cpu)
                     .fold(0, u64::saturating_add)
             } else {
                 0
@@ -2470,8 +2831,8 @@ impl Pool {
         let weight = self.reservation_weight(cpus, memory_bytes)?;
 
         let started = Instant::now();
-        let mut state = AdmissionState::new(if self.events { (self.clock)() } else { 0 });
-        let mut delay = POLL_INITIAL;
+        let mut state = AdmissionState::new((self.clock)(), self.events);
+        let mut wake: Option<wait::Wait> = None;
         let mut stamped: Option<Instant> = None;
         loop {
             // Like compiler admission, a persistently low available-memory
@@ -2495,8 +2856,11 @@ impl Pool {
                 self.mark_priority_wait();
                 stamped = Some(Instant::now());
             }
-            std::thread::sleep(jittered(delay));
-            delay = (delay * 2).min(POLL_MAX);
+            if let Some(wake) = &mut wake {
+                state.periodic = wake.pause();
+            } else {
+                wake = Some(self.new_wait());
+            }
         }
     }
 
@@ -2714,8 +3078,7 @@ impl Pool {
             .unwrap_or_else(|| (self.clock)());
         let mut state = AdmissionState {
             queued: queued.take(),
-            first_arrival_ms,
-            last_gate: None,
+            ..AdmissionState::new(first_arrival_ms, true)
         };
         let result = self.try_admit_state(resources, weight, predicted, &mut state, demand);
         *queued = state.queued;
@@ -2752,11 +3115,37 @@ impl Pool {
         events: &mut Vec<decisions::Event>,
     ) -> Result<Option<Permit>> {
         let leases = self.scope_dir().join(LEASES_DIR);
+        if let Some(permit) = claim(state, &leases) {
+            return Ok(Some(permit));
+        }
+        if state.periodic && state.queued.is_some() && self.queue_served(RECHECK_FRESHNESS) {
+            return Ok(None);
+        }
         std::fs::create_dir_all(&leases)
             .wrap_err_with(|| format!("failed to create {}", leases.display()))?;
         let registrar_path = self.scope_dir().join(POOL_LOCK);
         let mut registrar = fslock::LockFile::open(&registrar_path)?;
-        registrar.lock()?;
+        // A queued request is granted by whichever process runs the next pass.
+        // Blocked on the registrar behind those passes, it could not notice its
+        // own grant and would hold capacity without using it. It waits for the
+        // lock only when no pass ran lately, as when every holder is a version
+        // that admits only itself.
+        if state.queued.is_some() && stamp_is_fresh(&self.dir.join(SERVED_STAMP), SERVED_FRESHNESS)
+        {
+            if !registrar.try_lock()? {
+                return Ok(None);
+            }
+        } else {
+            registrar.lock()?;
+        }
+        if let Some(permit) = claim(state, &leases) {
+            return Ok(Some(permit));
+        }
+        // Only one periodic participant needs to scan the whole queue. Check
+        // again under the registrar after racing another timeout's pass.
+        if state.periodic && state.queued.is_some() && self.queue_served(RECHECK_FRESHNESS) {
+            return Ok(None);
+        }
         let live = scan_leases(&leases)?;
         let now = (self.clock)();
         let first_arrival_ms = state.first_arrival_ms;
@@ -2766,11 +3155,10 @@ impl Pool {
         let mut pressure = pressure_state
             .as_ref()
             .and_then(|path| crate::pressure::sample(path, now, self.pressure_probe).ok());
-        if self.pressure
+        let resuming = self.pressure
             && self.bytes_per_permit > 0
-            && !live.is_empty()
-            && crate::supervision::resumes_pending(&self.dir, now)
-        {
+            && crate::supervision::resumes_pending(&self.dir, now);
+        if resuming && !live.is_empty() {
             self.gated(state, "resumes-pending", events, || {
                 self.waiting_record(resources, weight, demand, first_arrival_ms, u64::MAX)
             });
@@ -2795,8 +3183,7 @@ impl Pool {
             });
             return Ok(None);
         }
-        let budget = self.effective_budget();
-        let capacity = budget.cpu;
+        let available_memory = (self.available_memory)();
         // The permit arithmetic bounds what history predicted; this bounds it
         // against the machine as it is right now, catching pressure the
         // ledger cannot see -- unmeasured crates already running, or memory
@@ -2807,7 +3194,7 @@ impl Pool {
         // so deferring would stall the one thing that could proceed and wait
         // out the deadline to reach the same answer.
         if let Some(needed) = predicted
-            && let Some(available) = (self.available_memory)()
+            && let Some(available) = &available_memory
             && available.bytes < needed
             && holds_short_memory(
                 &self.dir,
@@ -2823,7 +3210,9 @@ impl Pool {
         }
         let waiters = self.scope_dir().join(WAITERS_DIR);
         std::fs::create_dir_all(&waiters)?;
-        let waiting = scan_waiters_logged(&waiters, Some(self), events)?;
+        let (paths, records): (Vec<_>, Vec<_>) = scan_waiters_logged(&waiters, Some(self), events)?
+            .into_iter()
+            .unzip();
         let ticket = state.queued.as_ref().map_or(u64::MAX, |entry| entry.ticket);
         let mut request = self.waiting_record(resources, weight, demand, first_arrival_ms, ticket);
         // A waiter in another container cannot use this container's spare
@@ -2832,7 +3221,7 @@ impl Pool {
         let local_waiting = self.priority == SchedulerPriority::Low
             && self.scope.is_none()
             && (self.domain_priority_wait_is_fresh()
-                || waiting.iter().any(|entry| {
+                || records.iter().any(|entry| {
                     entry.priority == "normal" && entry.domain == self.pressure_domain
                 }));
         let domain = self.priority_budget(
@@ -2847,12 +3236,6 @@ impl Pool {
         }
         request.domain_cpu_cap = Some(domain.cpu);
         request.domain_memory_cap = Some(domain.memory_bytes);
-        request.global_capacity = Some(capacity);
-        request.cpu_cap = Some(budget.cpu);
-        request.mem_cap = Some(budget.memory_bytes);
-        let trace = self
-            .events
-            .then(|| std::cell::RefCell::new(decisions::Trace::default()));
         // The usual idle-scope escape admits oversized work. While local
         // normal work waits, that escape must not consume its reserved room.
         let exceeds_local_headroom = self.priority == SchedulerPriority::Low
@@ -2867,52 +3250,112 @@ impl Pool {
             self.gated(state, "priority-headroom", events, || request.clone());
             return Ok(None);
         }
-        let decision =
-            admission_decision_traced(capacity, &live, waiting.iter(), &request, trace.as_ref());
-        if decision == AdmissionDecision::Waiting {
-            if let Some(entry) = &state.queued {
-                let serialized_record = serde_json::to_vec(&request)?;
-                if entry.serialized_record != serialized_record {
-                    let guard = self.lock_record(&waiters, &serialized_record)?;
-                    state.queued = Some(QueueEntry {
-                        ticket,
-                        _guard: guard,
-                        serialized_record,
-                        record: self.events.then(|| request.clone()),
-                    });
+        let pass = admission_pass(
+            live,
+            &records,
+            request,
+            Handoff {
+                budget: self.budget(),
+                gate: predicted.map(|bytes| Gate {
+                    bytes,
+                    until_ms: state.gate_until_ms,
+                }),
+            },
+            PassContext {
+                now_ms: now,
+                normal_waiting: self.priority_wait_is_fresh(),
+                available_memory: available_memory.as_ref().map(|available| MemoryGate {
+                    available,
+                    dir: &self.dir,
+                    contains: self.cgroup_contains,
+                }),
+                // Each admission spaces out the next: recovery admits one at a
+                // time, and once anything runs, pressure or work waiting to
+                // resume gates the rest.
+                single: resuming
+                    || pressure.as_ref().is_some_and(|pressure| {
+                        pressure.valid && (pressure.pressured || pressure.recovered_ms.is_some())
+                    }),
+            },
+            self.events,
+        );
+        self.mark_served();
+        let mut permit = None;
+        let mut granted = false;
+        for grant in pass.grants {
+            let live = &pass.live[..grant.live_before];
+            let lease = &pass.live[grant.live_before];
+            let (record, granted_by) = match grant.grantee {
+                Grantee::Request => {
+                    let mut granted_permit =
+                        self.lock_record(&leases, &serde_json::to_vec(lease)?)?;
+                    granted_permit.granted_cpu = lease.cpu;
+                    LAST_GRANT
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(self.dir.clone(), granted_permit.path.clone());
+                    permit = Some(granted_permit);
+                    (&pass.request, None)
                 }
-            } else {
-                let ticket = waiting
-                    .iter()
-                    .map(|entry| entry.ticket)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| eyre::eyre!("scheduler queue exhausted"))?;
-                let record = Waiting { ticket, ..request };
-                let serialized_record = serde_json::to_vec(&record)?;
+                Grantee::Queued(index) => match hand_off(&paths[index], &leases, lease) {
+                    Ok(true) => (&pass.queue[index], Some(std::process::id())),
+                    Ok(false) => continue,
+                    Err(error) => {
+                        debug!("a queued request was left to admit itself: {error:#}");
+                        continue;
+                    }
+                },
+            };
+            granted = true;
+            if let Some(trace) = grant.trace {
+                self.admitted_event(record, live, grant.decision, trace, granted_by, events);
+            }
+        }
+        if granted && let Some((path, sample)) = pressure_state.as_ref().zip(pressure.as_mut()) {
+            sample.last_admission_ms = Some(now);
+            let _ = crate::pressure::save(path, sample);
+        }
+        if let Some(permit) = permit {
+            state.queued = None;
+            state.last_gate = None;
+            return Ok(Some(permit));
+        }
+        let request = pass.request;
+        if let Some(entry) = &state.queued {
+            let serialized_record = serde_json::to_vec(&request)?;
+            if entry.serialized_record != serialized_record {
+                let guard = self.lock_record(&waiters, &serialized_record)?;
                 state.queued = Some(QueueEntry {
                     ticket,
-                    _guard: self.lock_record(&waiters, &serialized_record)?,
+                    _guard: guard,
                     serialized_record,
-                    record: self.events.then(|| record.clone()),
+                    resources,
+                    weight,
+                    record: self.events.then(|| request.clone()),
                 });
-                self.decision_event("enqueued", &record, None, events);
-                state.last_gate = None;
             }
-            return Ok(None);
+        } else {
+            let ticket = records
+                .iter()
+                .map(|entry| entry.ticket)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| eyre::eyre!("scheduler queue exhausted"))?;
+            let record = Waiting { ticket, ..request };
+            let serialized_record = serde_json::to_vec(&record)?;
+            state.queued = Some(QueueEntry {
+                ticket,
+                _guard: self.lock_record(&waiters, &serialized_record)?,
+                serialized_record,
+                resources,
+                weight,
+                record: self.events.then(|| record.clone()),
+            });
+            self.decision_event("enqueued", &record, None, events);
+            state.last_gate = None;
         }
-        let permit = self.grant(&leases, resources, weight, demand)?;
-        if let Some(trace) = trace {
-            self.admitted_event(&request, &live, decision, trace.into_inner(), events);
-        }
-        state.queued = None;
-        state.last_gate = None;
-        if let Some((path, state)) = pressure_state.as_ref().zip(pressure.as_mut()) {
-            state.last_admission_ms = Some(now);
-            let _ = crate::pressure::save(path, state);
-        }
-        Ok(Some(permit))
+        Ok(None)
     }
 
     fn waiting_record(
@@ -2925,7 +3368,7 @@ impl Pool {
     ) -> Waiting {
         Waiting {
             first_arrival_ms: self.events.then_some(first_arrival_ms),
-            pid: self.events.then(std::process::id),
+            pid: Some(std::process::id()),
             name: demand.map(|d| d.name.clone()),
             mode_key: demand.map(|d| {
                 d.compile_mode
@@ -2946,11 +3389,15 @@ impl Pool {
             memory_bytes: Some(resources.memory_bytes),
             bytes_per_permit: self.bytes_per_permit,
             build: self.build.clone(),
+            cgroups: (!self.memory_cgroups.is_empty()).then(|| self.memory_cgroups.to_vec()),
+            handoff: None,
         }
     }
 
-    /// Create and lock this process's lease. Runs under the registrar lock,
-    /// which is what keeps the moment between creation and locking private.
+    /// Create and exclusively lock an empty lease or queue file before writing
+    /// its record. The registrar serializes publishers; locking before valid
+    /// bytes appear also keeps a read-only observer from taking the file's
+    /// lock between publication and ownership.
     ///
     /// The name has to be unique against processes this one cannot see. A pid
     /// is only unique within its namespace, and two containers sharing a cache
@@ -2960,40 +3407,6 @@ impl Pool {
     /// and this compilation would then run unscheduled. So the name carries a
     /// token drawn once per process, and the file is created exclusively so
     /// that a collision is an error to retry rather than an overwrite.
-    fn grant(
-        &self,
-        leases: &Path,
-        resources: Resources,
-        weight: u64,
-        demand: Option<&Demand>,
-    ) -> Result<Permit> {
-        let lease = serde_json::to_vec(&Lease {
-            name: demand.map(|d| d.name.clone()),
-            mode_key: demand.map(|d| {
-                d.compile_mode
-                    .clone()
-                    .unwrap_or_else(|| ledger_key(&d.name, d.links))
-            }),
-            version: LEASE_VERSION,
-            cpu: Some(resources.cpu),
-            memory_bytes: Some(resources.memory_bytes),
-            weight,
-            priority: self.priority.as_str().into(),
-            build_id: self.build.as_ref().map(|(id, _)| id.clone()),
-            domain: Some(self.pressure_domain.into()),
-            cgroups: (!self.memory_cgroups.is_empty()).then(|| self.memory_cgroups.to_vec()),
-            bytes_per_permit: self.bytes_per_permit,
-            written: Some(crate::util::Stamp::now()),
-        })?;
-        let mut permit = self.lock_record(leases, &lease)?;
-        permit.granted_cpu = Some(resources.cpu);
-        LAST_GRANT
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(self.dir.clone(), permit.path.clone());
-        Ok(permit)
-    }
-
     fn lock_record(&self, leases: &Path, record: &[u8]) -> Result<Permit> {
         let mut last = None;
         for _ in 0..LEASE_NAME_ATTEMPTS {
@@ -3009,13 +3422,15 @@ impl Pool {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    std::io::Write::write_all(&mut file, record)
-                        .wrap_err_with(|| format!("failed to write {}", path.display()))?;
-                    drop(file);
                     let mut lock = fslock::LockFile::open(&path)?;
                     if !lock.try_lock()? {
                         eyre::bail!("a freshly created lease was already locked");
                     }
+                    std::io::Write::write_all(&mut file, record)
+                        .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+                    #[cfg(test)]
+                    tests::record_after_write(&path);
+                    drop(file);
                     return Ok(Permit {
                         lock: Some(lock),
                         path,
@@ -3055,7 +3470,7 @@ impl Pool {
         if self.scope.is_some() {
             return false;
         }
-        Self::priority_stamp_is_fresh(&self.dir.join(PRIORITY_WAIT_STAMP))
+        stamp_is_fresh(&self.dir.join(PRIORITY_WAIT_STAMP), PRIORITY_WAIT_FRESHNESS)
     }
 
     fn domain_priority_stamp(&self) -> PathBuf {
@@ -3083,15 +3498,50 @@ impl Pool {
     }
 
     fn domain_priority_wait_is_fresh(&self) -> bool {
-        self.scope.is_none() && Self::priority_stamp_is_fresh(&self.domain_priority_stamp())
+        self.scope.is_none()
+            && stamp_is_fresh(&self.domain_priority_stamp(), PRIORITY_WAIT_FRESHNESS)
     }
 
-    fn priority_stamp_is_fresh(path: &Path) -> bool {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|since| since < PRIORITY_WAIT_FRESHNESS)
+    /// Only a pass in this pressure domain can grant this queued request.
+    fn queue_served(&self, freshness: Duration) -> bool {
+        use std::io::Read as _;
+        let served = || -> std::io::Result<bool> {
+            let mut file = File::open(self.scope_dir().join(SERVED_STAMP))?;
+            if !file
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age < freshness)
+            {
+                return Ok(false);
+            }
+            // Compare without allocating, including domains longer than one
+            // buffer. An older mbx writes an empty stamp: it does not prove
+            // this domain was served, so it cannot suppress a recovery scan.
+            let mut domain = self.pressure_domain.as_bytes();
+            let mut buffer = [0_u8; 128];
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    return Ok(domain.is_empty());
+                }
+                let Some(rest) = domain.strip_prefix(&buffer[..count]) else {
+                    return Ok(false);
+                };
+                domain = rest;
+            }
+        };
+        served().unwrap_or(false)
+    }
+
+    fn mark_served(&self) {
+        // A lost touch costs only time: queued requests then wait for the
+        // registrar to serve themselves.
+        if let Err(error) =
+            std::fs::write(self.scope_dir().join(SERVED_STAMP), self.pressure_domain)
+        {
+            debug!("the admission pass stamp was not touched: {error}");
+        }
     }
 
     fn note_compilation(&self, demand: &Demand, status: &ExitStatus) {
@@ -3681,6 +4131,18 @@ pub(crate) struct SchedulerReport {
     decisions: decisions::Summary,
 }
 
+/// The activity-only statistics projection, separate from the full version-one report.
+#[derive(Debug, Serialize)]
+pub(crate) struct SchedulerActivityReport {
+    version: u8,
+    scheduler: SchedulerActivitySnapshot,
+}
+
+#[derive(Debug, Serialize)]
+struct SchedulerActivitySnapshot {
+    activity: Vec<SchedulerActivity>,
+}
+
 #[derive(Debug, Serialize)]
 struct SchedulerEntry {
     key: String,
@@ -3719,8 +4181,21 @@ struct SchedulerActivity {
     charged_memory_bytes: u64,
     charged_bytes: u64,
     age_secs: Option<u64>,
+    pid: Option<u32>,
+    ticket: Option<u64>,
+    queue_position: Option<usize>,
+    live: Option<bool>,
 }
 
+// Probe only waiter records, using a plain file so closing an acquired lock
+// neither truncates an abandoned record (as fslock would) nor reclaims it.
+fn waiter_is_live(file: &File) -> std::io::Result<bool> {
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
 /// Charges under the global scheduler settings. A workspace `.mbx.toml` can
 /// change them for its own builds, and only `mbx cargo` resolves which
 /// workspace that is; lease and waiter records keep what was really charged.
@@ -3734,6 +4209,16 @@ pub(crate) fn scheduler_report(config: &Config) -> SchedulerReport {
     );
     report.memory_capacity = config.scheduler.memory_bytes.unwrap_or(0);
     report
+}
+
+/// Collect only current activity, without store statistics or scheduler histories.
+pub(crate) fn scheduler_activity_report(config: &Config) -> SchedulerActivityReport {
+    SchedulerActivityReport {
+        version: 2,
+        scheduler: SchedulerActivitySnapshot {
+            activity: activity_snapshot(&config.cache_dir.join(SCHEDULER_DIR)),
+        },
+    }
 }
 
 fn scheduler_snapshot(
@@ -3765,69 +4250,7 @@ fn scheduler_snapshot(
             calibrated: ledger.sibling_residuals.len() >= 50,
         }))
         .collect();
-    let mut activity = Vec::new();
-    for (subdir, kind) in [(LEASES_DIR, "lease"), (WAITERS_DIR, "waiter")] {
-        let Ok(files) = std::fs::read_dir(dir.join(subdir)) else {
-            continue;
-        };
-        let mut paths: Vec<_> = files
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
-        paths.sort();
-        for path in paths {
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let age_secs = std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .map(|d| d.as_secs());
-            let record = if kind == "lease" {
-                serde_json::from_slice::<Lease>(&bytes).ok().map(|mut l| {
-                    if let Some(name) = path.file_name() {
-                        apply_charge(&mut l, &dir.join(CHARGES_DIR).join(name));
-                    }
-                    (
-                        l.resources(),
-                        l.name,
-                        l.mode_key,
-                        l.build_id,
-                        l.domain,
-                        l.weight,
-                        l.bytes_per_permit,
-                    )
-                })
-            } else {
-                serde_json::from_slice::<Waiting>(&bytes).ok().map(|w| {
-                    (
-                        w.resources(),
-                        w.name,
-                        w.mode_key,
-                        w.build.map(|(id, _)| id),
-                        Some(w.domain),
-                        w.weight,
-                        w.bytes_per_permit,
-                    )
-                })
-            };
-            if let Some((resources, name, mode, build, domain, weight, unit)) = record {
-                let unknown = || "unknown".to_owned();
-                activity.push(SchedulerActivity {
-                    kind,
-                    name: name.unwrap_or_else(unknown),
-                    mode_key: mode.unwrap_or_else(unknown),
-                    build_id: build.unwrap_or_else(unknown),
-                    pressure_domain: domain.unwrap_or_else(unknown),
-                    charged_permits: weight,
-                    charged_cpu: resources.cpu,
-                    charged_memory_bytes: resources.memory_bytes,
-                    charged_bytes: weight.saturating_mul(unit),
-                    age_secs,
-                });
-            }
-        }
-    }
+    let activity = activity_snapshot(dir);
     let keys: std::collections::BTreeSet<_> = ledger
         .crates
         .keys()
@@ -4058,6 +4481,7 @@ impl LedgerCache {
 #[cfg(test)]
 thread_local! {
     static LEDGER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPORT_SUMMARY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn read_ledger(path: &Path) -> MemoryLedger {
@@ -4387,7 +4811,10 @@ fn charged_leases(leases: &Path) -> std::collections::HashSet<std::ffi::OsString
 /// cancelled waiter cannot leave a permanent head-of-line blocker.
 #[cfg(test)]
 fn scan_waiters(directory: &Path) -> Result<Vec<Waiting>> {
-    scan_waiters_logged(directory, None, &mut Vec::new())
+    Ok(scan_waiters_logged(directory, None, &mut Vec::new())?
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect())
 }
 
 #[cfg(test)]
@@ -4397,11 +4824,12 @@ thread_local! {
     static FAIL_AFTER_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Every live queue record, beside the path its holder keeps locked.
 fn scan_waiters_logged(
     directory: &Path,
     pool: Option<&Pool>,
     events: &mut Vec<decisions::Event>,
-) -> Result<Vec<Waiting>> {
+) -> Result<Vec<(PathBuf, Waiting)>> {
     let mut waiting = Vec::new();
     for entry in std::fs::read_dir(directory)? {
         let path = entry?.path();
@@ -4424,7 +4852,7 @@ fn scan_waiters_logged(
             if pool.is_some_and(|pool| pool.events) && record.first_arrival_ms.is_none() {
                 record.first_arrival_ms = waiter_mtime_ms(&path);
             }
-            waiting.push(record);
+            waiting.push((path, record));
         }
     }
     Ok(waiting)
@@ -4510,6 +4938,77 @@ fn scan_leases(leases: &Path) -> Result<Vec<Lease>> {
         live.push(lease);
     }
     Ok(live)
+}
+
+/// The lease a pass granted this queued request, if one did: its record,
+/// renamed into the leases directory under the lock this process holds.
+fn claim(state: &mut AdmissionState, leases: &Path) -> Option<Permit> {
+    let granted = leases.join(state.queued.as_ref()?._guard.path.file_name()?);
+    std::fs::symlink_metadata(&granted).ok()?;
+    let mut entry = state.queued.take()?;
+    state.claimed = Some((entry.resources, entry.weight));
+    state.last_gate = None;
+    // Nothing is left at the queue path for the entry's release to empty.
+    let lock = entry._guard.lock.take();
+    Some(Permit {
+        lock,
+        path: granted,
+        held_for_build: None,
+        granted_cpu: Some(entry.resources.cpu),
+    })
+}
+
+/// Grant a queued request on its holder's behalf: its record becomes its
+/// lease, renamed into the leases directory. The holder keeps its lock
+/// across the rename, so the lease lives exactly as long as the process that
+/// will run under it, woken by the directory change. `false` means the
+/// holder left before its grant reached it.
+fn hand_off(record: &Path, leases: &Path, lease: &Lease) -> Result<bool> {
+    let name = record
+        .file_name()
+        .ok_or_else(|| eyre::eyre!("queue record {} has no file name", record.display()))?;
+    let granted = leases.join(name);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(record)
+    {
+        Ok(mut file) => std::io::Write::write_all(&mut file, &serde_json::to_vec(lease)?)
+            .wrap_err_with(|| format!("failed to write {}", record.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("failed to open {}", record.display()));
+        }
+    }
+    match std::fs::rename(record, &granted) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("failed to grant {}", record.display()));
+        }
+    }
+    // A holder that died since the scan holds nothing: reclaim its lease now
+    // rather than count it. One that already claimed, ran and released it
+    // has removed it.
+    let mut lock = match fslock::LockFile::open(&granted) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if lock.try_lock()? {
+        drop(lock);
+        let _ = std::fs::remove_file(&granted);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn stamp_is_fresh(path: &Path, freshness: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|since| since < freshness)
 }
 
 /// What the ledger should remember about one finished compilation.
@@ -4634,6 +5133,125 @@ fn oom_killed(_status: &ExitStatus) -> bool {
 fn jittered(delay: Duration) -> Duration {
     use rand::RngExt as _;
     delay + delay.mul_f64(rand::rng().random_range(0.0..0.5))
+}
+
+fn activity_snapshot(dir: &Path) -> Vec<SchedulerActivity> {
+    let mut activity = Vec::new();
+    for (subdir, kind) in [(LEASES_DIR, "lease"), (WAITERS_DIR, "waiter")] {
+        let first_activity = activity.len();
+        let Ok(files) = std::fs::read_dir(dir.join(subdir)) else {
+            continue;
+        };
+        let mut paths: Vec<_> = files
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        if kind == "lease" {
+            paths.sort();
+        }
+        for path in paths {
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
+                continue;
+            }
+            #[cfg(test)]
+            tests::snapshot_after_read(&path);
+            let age_secs = file
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs());
+            let record = if kind == "lease" {
+                serde_json::from_slice::<Lease>(&bytes).ok().map(|mut l| {
+                    if let Some(name) = path.file_name() {
+                        apply_charge(&mut l, &dir.join(CHARGES_DIR).join(name));
+                    }
+                    (
+                        l.resources(),
+                        l.name,
+                        l.mode_key,
+                        l.build_id,
+                        l.domain,
+                        l.weight,
+                        l.bytes_per_permit,
+                        None,
+                        None,
+                    )
+                })
+            } else {
+                serde_json::from_slice::<Waiting>(&bytes).ok().map(|w| {
+                    (
+                        w.resources(),
+                        w.name,
+                        w.mode_key,
+                        w.build.map(|(id, _)| id),
+                        Some(w.domain),
+                        w.weight,
+                        w.bytes_per_permit,
+                        w.pid,
+                        Some(w.ticket),
+                    )
+                })
+            };
+            if let Some((resources, name, mode, build, domain, weight, unit, pid, ticket)) = record
+            {
+                let live = if kind == "waiter" {
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(_) => waiter_is_live(&file)
+                            .inspect_err(|error| {
+                                debug!(
+                                    "failed to probe scheduler waiter {}: {error}",
+                                    path.display()
+                                );
+                            })
+                            .ok(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            debug!(
+                                "failed to inspect scheduler waiter {}: {error}",
+                                path.display()
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let unknown = || "unknown".to_owned();
+                activity.push(SchedulerActivity {
+                    kind,
+                    name: name.unwrap_or_else(unknown),
+                    mode_key: mode.unwrap_or_else(unknown),
+                    build_id: build.unwrap_or_else(unknown),
+                    pressure_domain: domain.unwrap_or_else(unknown),
+                    charged_permits: weight,
+                    charged_cpu: resources.cpu,
+                    charged_memory_bytes: resources.memory_bytes,
+                    charged_bytes: weight.saturating_mul(unit),
+                    age_secs,
+                    pid,
+                    ticket,
+                    queue_position: None,
+                    live,
+                });
+            }
+        }
+        if kind == "waiter" {
+            let waiting = &mut activity[first_activity..];
+            waiting.sort_unstable_by_key(|row| row.ticket);
+            let mut position = 0;
+            for row in waiting {
+                if row.live == Some(true) {
+                    position += 1;
+                    row.queue_position = Some(position);
+                }
+            }
+        }
+    }
+    activity
 }
 
 #[cfg(test)]
