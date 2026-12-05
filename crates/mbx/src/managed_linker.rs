@@ -638,6 +638,25 @@ fn host_target(cargo_arguments: &[String]) -> Option<String> {
         .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
 }
 
+/// The targets rustc knows by name, each the name Cargo gives the target's
+/// directory below a target directory. Empty when rustc cannot say.
+pub(crate) fn target_list(cargo_arguments: &[String]) -> std::collections::BTreeSet<String> {
+    rustc_command(cargo_arguments)
+        .args(["--print", "target-list"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|list| {
+            list.lines()
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn host_install_name() -> String {
     host_target(&[])
         .unwrap_or_else(|| format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS))

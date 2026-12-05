@@ -268,21 +268,43 @@ mbx[target]: copied 302 registry build units from /home/me/src/project
 ```
 
 mbx tries other managed targets, most recently used first, and copies from the
-first one with units for this checkout's dependencies. Where the filesystem
-records access times, it copies only the units that profile's latest build
-read. The same profile below each target triple the other checkout built is
-copied too, so a target chosen in Cargo configuration is covered. Copies are
-reflinks where the filesystem supports them.
+first one with units for this checkout's dependencies. Only the dependencies
+the build can read are copied: those the packages it names with `-p` reach in
+`Cargo.lock`, or every one in the lockfile when it names none. A later build
+of other packages restores theirs from the cache. Where the filesystem records
+access times, it copies only the units that profile's latest build read. The
+same profile below each target triple the other checkout built is copied too,
+so a target chosen in Cargo configuration is covered. A directory below
+`target/` named for no target that rustc knows, such as one a
+`--target-dir target/lint` gives a lint of its own, is another build's and is
+neither copied nor counted as this build's. Copies are reflinks where the
+filesystem supports them.
 
+Every profile of the build, the host's and each target's, comes from that one
+checkout. rustc names each dependency of a crate by the crate hash it had in
+the build that compiled the crate, and two checkouts can give the same
+dependency unit different crate hashes. A target's units read the host
+profile's proc macros, so a target profile copied from one checkout beside a
+host profile from another is fresh to Cargo and fails in rustc with `can't find
+crate`. A dependency the build compiles instead of copying is newer than the
+copies that read it, and Cargo rebuilds those.
 `check` and `clippy` in their [check lane](#check-lanes), and editor checks
 under `target/rust-analyzer`, are seeded the same way from that directory in
 the other checkout. The first `cargo check` in a new worktree then checks only
 the workspace's own crates. mbx skips this step when:
 
-- the profile already has a `build/` directory in this checkout
+- this checkout has built the profile, for the host or for any target
+- a build in this checkout holds the Cargo lock of any of the profiles
 - the Cargo running this build is older than 1.100
-- a build holds the Cargo lock of either profile
+- the build reaches no registry or Git package
 - no other checkout was built by Cargo 1.100 or later
+
+mbx never takes the other checkout's Cargo locks, so a build there never waits
+for a copy. A unit Cargo rebuilds there while mbx copies it is left out: Cargo
+empties a unit's fingerprint before rebuilding it, and rustc gives what it
+writes a new modification time, so mbx publishes a copied unit only when its
+fingerprint reads the same as before the copy and every other file kept its
+size and time.
 
 Path dependencies and workspace members are never copied. Cargo trusts their
 source modification times, so a copied unit could pass as fresh with another
@@ -456,6 +478,16 @@ of the whole result, and losing one costs a recompile.
 This changes only the order. Nothing is removed while the store fits its
 budget, and switching back to an earlier lockfile still restores whatever has
 not been evicted.
+
+Collecting the target directory of a checkout that still exists leaves its
+`target` link in place, naming a directory that is gone. The next build in the
+checkout places the directory again and restores what it needs from the cache.
+That includes a build that names its own directory with `--target-dir`,
+`CARGO_TARGET_DIR`, or `build.target-dir` at or below `target/`, such as
+`target/lint`: Cargo cannot create a directory through a link to nothing, so mbx
+places the directory first and Cargo still writes where it was told. A real
+`target/` directory, a link that names something else, and a build that names a
+directory outside `target/` are left as they are.
 
 ### Unused build units
 
