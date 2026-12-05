@@ -58,16 +58,16 @@ pub use agent::{
     FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
     FileSnapshot, HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
     RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
-    ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file, digest_file_validated,
-    generation_task_identity, is_task_identity, merge_task_action_predictions,
-    task_manifest_actions,
+    TaskManifestOverflow, ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file,
+    digest_file_validated, generation_task_identity, is_task_identity,
+    merge_task_action_predictions, task_manifest_actions,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};
 pub use local::{
     ACTION_CONFLICT_MESSAGE, ActionStoreOutcome, CapturedOutput, LocalActionCache, LocalCas,
-    STORE_SPACE_REFUSED_MESSAGE, SpaceReserve, StoreSpaceRefused, USE_REFRESH, read_untouched,
-    record_file_use,
+    LocalPredictionIndex, PREDICTION_INDEX_DIR, STORE_SPACE_REFUSED_MESSAGE, SpaceReserve,
+    StoreSpaceRefused, USE_REFRESH, read_untouched, record_file_use,
 };
 pub use mbx_cache_protocol::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
@@ -94,7 +94,9 @@ pub use remote_http::fuzz_decode_blob_pack;
 pub(crate) use remote_http::{BlobPackLimits, blob_pack_chunk};
 use remote_s3::S3RemoteCache;
 pub use remote_s3::{S3ConditionalWrites, S3RemoteCacheConfig};
-pub use shared_file::{clone_or_copy, open_shared_lock, shared_tempfile_builder};
+pub use shared_file::{
+    clone_or_copy, open_shared_lock, shared_tempfile_builder, write_atomic, write_atomic_unsynced,
+};
 pub use sigv4::S3Credentials;
 
 /// The directory, at the root of a result's output tree, holding the record

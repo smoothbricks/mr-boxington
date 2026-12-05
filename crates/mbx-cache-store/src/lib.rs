@@ -1,14 +1,15 @@
 //! Store inspection and garbage collection.
 //!
-//! The store holds six trees: `cas/v1` for content-addressed objects,
-//! `action-results/v1` for the results that reference them, `task-manifests/v1`
-//! for the prediction index, `checkouts/v1` for the checkouts that have built
-//! each identity, `build-receipts/v1` for exact completed build closures, and
-//! `sessions/v1` for per-build event streams. Only the first two are collected
-//! for size; receipts are small, checkout records expire with their checkout
-//! claims, a manifest goes once no live checkout claims its identity, and
-//! session streams are bounded by age and count because they are history
-//! rather than cache content.
+//! The store holds seven trees: `cas/v1` for content-addressed objects,
+//! `action-results/v1` for the results that reference them, `predictions/v1`
+//! for the local per-invocation prediction index, `task-manifests/v1` for
+//! lockfile-grouped prediction manifests, `checkouts/v1` for the checkouts that
+//! have built each identity, `build-receipts/v1` for exact completed build
+//! closures, and `sessions/v1` for per-build event streams. Only the first
+//! three are collected for size; receipts are small, checkout records expire
+//! with their checkout claims, a manifest goes once no live checkout claims its
+//! identity, and session streams are bounded by age and count because they are
+//! history rather than cache content.
 
 mod events;
 #[cfg(test)]
@@ -18,9 +19,9 @@ mod locked;
 use eyre::{Context, Result};
 use locked::LockedPackages;
 use mbx_cache_core::{
-    ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
-    RemoteActionResult, RustcMetadata, TaskActionManifest, is_task_identity,
-    merge_task_action_predictions, task_manifest_actions,
+    ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalActionCache,
+    LocalCas, LocalPredictionIndex, PREDICTION_INDEX_DIR, RemoteActionResult, RustcMetadata,
+    TaskActionManifest, is_task_identity, merge_task_action_predictions, task_manifest_actions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2095,6 +2096,7 @@ type DanglingReadHook = Box<dyn FnMut(&Path)>;
 #[cfg(test)]
 thread_local! {
     static ACTION_RECORD_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREDICTION_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs after collection finds a record dangling and before it claims it.
     static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
         const { std::cell::RefCell::new(None) };
@@ -2111,11 +2113,21 @@ fn gc_with_mode(
 ) -> Result<GcOutcome> {
     let mut objects = walk_files(&store.join(CAS_DIR))?;
     let mut results = walk_files(&store.join(ACTION_RESULTS_DIR))?;
+    // Stat only here so index bytes count in `live_bytes` without opening
+    // tens of thousands of entries on a sweep that removes nothing.
+    let mut walked_predictions = Some(walk_prediction_entries(store, &already_removed)?);
     objects.retain(|entry| !already_removed.contains(&entry.path));
     results.retain(|entry| !already_removed.contains(&entry.path));
     let mut live_bytes = objects
         .iter()
         .chain(results.iter())
+        .chain(
+            walked_predictions
+                .as_deref()
+                .expect("walked once")
+                .iter()
+                .map(|prediction| &prediction.entry),
+        )
         .map(|entry| entry.size)
         .sum::<u64>();
 
@@ -2140,6 +2152,7 @@ fn gc_with_mode(
     outcome.removed_bytes += manifests.removed_bytes;
 
     let mut virtually_removed = already_removed;
+    let was_over_budget = live_bytes > max_bytes;
     if live_bytes > max_bytes {
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
@@ -2188,6 +2201,7 @@ fn gc_with_mode(
     let walk_trees = outcome.removed_objects > 0;
     let cas = LocalCas::new(store);
     let mut trees = HashMap::new();
+    let mut removed_any_result = false;
     for entry in &results {
         match action_result_is_dangling(
             &cas,
@@ -2269,12 +2283,91 @@ fn gc_with_mode(
         };
         match removal {
             Removal::Removed => {
+                removed_any_result = true;
+                virtually_removed.insert(entry.path.clone());
                 live_bytes = live_bytes.saturating_sub(entry.size);
                 outcome.removed_action_results += 1;
                 outcome.removed_bytes += entry.size;
             }
-            Removal::Missing => live_bytes = live_bytes.saturating_sub(entry.size),
+            Removal::Missing => {
+                removed_any_result = true;
+                virtually_removed.insert(entry.path.clone());
+                live_bytes = live_bytes.saturating_sub(entry.size);
+            }
             Removal::Blocked => {}
+        }
+    }
+
+    // Collect local per-invocation prediction index entries only when this
+    // sweep evicted or removed something (or was over budget): an idle sweep
+    // stats the tree for `live_bytes` without reading every entry.
+    let sweep_predictions = was_over_budget
+        || outcome.removed_objects > 0
+        || outcome.removed_action_results > 0
+        || removed_any_result;
+    if sweep_predictions {
+        let predictions = read_prediction_entries(walked_predictions.take().expect("walked once"));
+        let action_cache = LocalActionCache::new(store);
+        let prediction_index = LocalPredictionIndex::new(store);
+        let action_is_gone = |action: Option<&CacheDigest>| match action {
+            None => true,
+            Some(action) => match action_cache.path_for(action) {
+                Ok(path) => {
+                    virtually_removed.contains(&path) || matches!(path.try_exists(), Ok(false))
+                }
+                Err(_) => true,
+            },
+        };
+        for prediction in &predictions {
+            if !action_is_gone(prediction.action.as_ref()) {
+                continue;
+            }
+            let removal = if dry_run {
+                Removal::Removed
+            } else {
+                // Re-check before unlinking so a concurrent build that replaced
+                // this entry with a prediction for a live action keeps its update.
+                let still_dangling = match read_prediction_entry_bytes(&prediction.entry.path) {
+                    Ok(bytes) => {
+                        let current_action = LocalPredictionIndex::parse_entry(&bytes)
+                            .filter(|current| {
+                                prediction_index
+                                    .path_for(&current.invocation)
+                                    .ok()
+                                    .as_deref()
+                                    == Some(prediction.entry.path.as_path())
+                            })
+                            .map(|current| current.action);
+                        action_is_gone(current_action.as_ref())
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        live_bytes = live_bytes.saturating_sub(prediction.entry.size);
+                        continue;
+                    }
+                    Err(error) if held_by_another_process(&error) => {
+                        log::debug!(
+                            "could not inspect {} for eviction: {error}",
+                            prediction.entry.path.display()
+                        );
+                        continue;
+                    }
+                    Err(_) => false,
+                };
+                if !still_dangling {
+                    continue;
+                }
+                remove(&prediction.entry.path)?
+            };
+            match removal {
+                Removal::Removed => {
+                    live_bytes = live_bytes.saturating_sub(prediction.entry.size);
+                    outcome.removed_bytes += prediction.entry.size;
+                }
+                Removal::Missing => {
+                    live_bytes = live_bytes.saturating_sub(prediction.entry.size);
+                }
+                Removal::Blocked => {}
+            }
         }
     }
 
@@ -2463,11 +2556,13 @@ fn stale_compilers_pass(
 
     let doomed = rooted_action_objects(store, stale.iter().map(|r| r.action.clone()));
     let kept = rooted_action_objects(store, kept_actions);
+    let mut removed_actions = HashSet::new();
     for result in &stale {
         if dry_run || matches!(remove(&result.entry.path)?, Removal::Removed) {
             outcome.removed_action_results += 1;
             outcome.removed_bytes += result.entry.size;
             planned.insert(result.entry.path.clone());
+            removed_actions.insert(result.action.clone());
         }
     }
     for path in doomed.difference(&kept) {
@@ -2478,6 +2573,20 @@ fn stale_compilers_pass(
             outcome.removed_objects += 1;
             outcome.removed_bytes += metadata.len();
             planned.insert(path.clone());
+        }
+    }
+    if !removed_actions.is_empty() {
+        let walked = walk_prediction_entries(store, &planned)?;
+        for prediction in read_prediction_entries(walked) {
+            if prediction
+                .action
+                .as_ref()
+                .is_some_and(|action| removed_actions.contains(action))
+                && (dry_run || matches!(remove(&prediction.entry.path)?, Removal::Removed))
+            {
+                outcome.removed_bytes += prediction.entry.size;
+                planned.insert(prediction.entry.path);
+            }
         }
     }
     Ok((outcome, planned))
@@ -3441,13 +3550,70 @@ fn digest_from_path(path: &Path, action_result: bool) -> Option<CacheDigest> {
 fn addressed_digest(store: &Path, path: &Path, action_result: bool) -> Option<CacheDigest> {
     let digest = digest_from_path(path, action_result)?;
     let canonical = if action_result {
-        mbx_cache_core::LocalActionCache::new(store)
-            .path_for(&digest)
-            .ok()?
+        LocalActionCache::new(store).path_for(&digest).ok()?
     } else {
         LocalCas::new(store).path_for(&digest).ok()?
     };
     (canonical == path).then_some(digest)
+}
+
+struct WalkedPrediction {
+    entry: Entry,
+    invocation: CacheDigest,
+}
+
+struct PredictionEntry {
+    entry: Entry,
+    action: Option<CacheDigest>,
+}
+
+fn read_prediction_entry_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    PREDICTION_INDEX_READS.with(|count| count.set(count.get() + 1));
+    mbx_cache_core::read_untouched(path)
+}
+
+fn walk_prediction_entries(
+    store: &Path,
+    already_removed: &HashSet<PathBuf>,
+) -> Result<Vec<WalkedPrediction>> {
+    let index = LocalPredictionIndex::new(store);
+    let mut entries = Vec::new();
+    for entry in walk_files(&store.join(PREDICTION_INDEX_DIR))? {
+        if already_removed.contains(&entry.path) {
+            continue;
+        }
+        let Some(invocation) = digest_from_path(&entry.path, true)
+            .filter(|digest| index.path_for(digest).ok().as_deref() == Some(entry.path.as_path()))
+        else {
+            // Skip in-progress atomic-write tempfiles and unrelated files.
+            continue;
+        };
+        entries.push(WalkedPrediction { entry, invocation });
+    }
+    Ok(entries)
+}
+
+fn read_prediction_entries(walked: Vec<WalkedPrediction>) -> Vec<PredictionEntry> {
+    let mut entries = Vec::with_capacity(walked.len());
+    for WalkedPrediction { entry, invocation } in walked {
+        let action = match read_prediction_entry_bytes(&entry.path) {
+            Ok(bytes) => LocalPredictionIndex::parse_entry(&bytes)
+                .filter(|prediction| prediction.invocation == invocation)
+                .map(|prediction| prediction.action),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if held_by_another_process(&error) => {
+                log::debug!(
+                    "could not inspect {} for eviction: {error}",
+                    entry.path.display()
+                );
+                continue;
+            }
+            Err(_) => None,
+        };
+        entries.push(PredictionEntry { entry, action });
+    }
+    entries
 }
 
 fn cached_tree_bytes(cache: &mut BTreeMap<PathBuf, u64>, root: &Path) -> u64 {
@@ -3497,40 +3663,11 @@ mod tests;
 /// [`write_atomic`] without the sync: for records every build rewrites and
 /// that a torn or missing file only makes one build older.
 fn write_advisory(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
-    let mut temporary = mbx_cache_core::shared_tempfile_builder()
-        .prefix(".mbx-")
-        .tempfile_in(parent)?;
-    use std::io::Write as _;
-    temporary.write_all(contents)?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .wrap_err_with(|| format!("failed atomic write: {}", path.display()))?;
-    Ok(())
+    mbx_cache_core::write_atomic_unsynced(path, contents)
+        .wrap_err_with(|| format!("failed atomic write: {}", path.display()))
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
-    let mut temporary = mbx_cache_core::shared_tempfile_builder()
-        .prefix(".mbx-")
-        .tempfile_in(parent)?;
-    use std::io::Write as _;
-    temporary.write_all(contents)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .wrap_err_with(|| format!("failed atomic write: {}", path.display()))?;
-    Ok(())
+    mbx_cache_core::write_atomic(path, contents)
+        .wrap_err_with(|| format!("failed atomic write: {}", path.display()))
 }
