@@ -16,7 +16,7 @@ mod unix {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::support;
 
@@ -841,7 +841,7 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             }
             if !running.exists() {
                 fs::write(&release, "release").unwrap();
-                let (_, output) = child.wait(Duration::from_secs(5));
+                let (_, output) = child.wait();
                 panic!("{name}: the test did not start within 20s:\n{output}");
             }
             // Only the enclosing lease is held: the run took none of its own.
@@ -851,7 +851,7 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             // directory shows the outer run's was not passed on.
             assert_eq!(fs::read_to_string(&running).unwrap(), "0|", "{name}");
             fs::write(&release, "release").unwrap();
-            let (status, output) = child.wait(Duration::from_secs(20));
+            let (status, output) = child.wait();
             assert!(status.success(), "{name}: {output}");
             assert!(
                 !output.contains("waiting for machine-wide scheduler capacity"),
