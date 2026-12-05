@@ -1090,10 +1090,7 @@ fn a_nix_wrapper_enforcing_purity_refuses_search_paths_it_would_drop() {
         assert_eq!(check(kept, &[], &wrapper), Ok(()), "{kept:?}");
     }
     for (dropped, path) in [
-        (
-            &["-I/work/project/include"][..],
-            "/work/project/include",
-        ),
+        (&["-I/work/project/include"][..], "/work/project/include"),
         (&["-isystem", "/opt/include"], "/opt/include"),
     ] {
         assert_eq!(

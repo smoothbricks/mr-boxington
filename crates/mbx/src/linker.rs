@@ -13,10 +13,12 @@
 
 use crate::session;
 use eyre::{Context, Result, bail};
-use mbx_cache_core::{AgentRequest, AgentResponse, CacheDigest, PinnedFile, canonical_json};
+use mbx_cache_core::{
+    AgentRequest, AgentResponse, CacheDigest, NIX_STORE, PinnedFile, canonical_json,
+};
 use mbx_cache_rustc::LinkerIdentity;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,6 +41,26 @@ const IDENTITY_ENVIRONMENT: &[&str] = &[
     "VCToolsVersion",
     "WindowsSdkDir",
     "WindowsSDKVersion",
+];
+
+/// The families of variables a Nix wrapper's link reads besides its command
+/// line. nixpkgs' cc-wrapper and bintools-wrapper read each one under its own
+/// name, under a role suffix (`_FOR_BUILD`, `_FOR_TARGET`) and under a target
+/// salt (`_arm64_apple_darwin`), and the `NIX_*_WRAPPER_*` variables choose
+/// among those. A variable is in a family when its name is the family's or
+/// extends it with `_`.
+const NIX_LINK_ENVIRONMENT: &[&str] = &[
+    "NIX_BINTOOLS_WRAPPER",
+    "NIX_BUILD_ID_STYLE",
+    "NIX_CC_WRAPPER",
+    "NIX_CFLAGS_LINK",
+    "NIX_CXXSTDLIB_LINK",
+    "NIX_DONT_SET_RPATH",
+    "NIX_DYNAMIC_LINKER",
+    "NIX_HARDENING_ENABLE",
+    "NIX_IGNORE_LD_THROUGH_GCC",
+    "NIX_LDFLAGS",
+    "NIX_SET_BUILD_ID",
 ];
 
 /// What the driver is asked to place, and which of it a key cannot do without.
@@ -147,6 +169,12 @@ pub(crate) fn identity_for(
     } else {
         which::which("cc").wrap_err("failed to find the linker driver `cc`")?
     };
+    refuse_nix_wrapped_link(
+        &driver,
+        Path::new(NIX_STORE),
+        fuse_ld,
+        std::env::vars_os().map(|(name, _)| name),
+    )?;
     let mut environment = IDENTITY_ENVIRONMENT
         .iter()
         .map(|name| ((*name).into(), std::env::var(name).ok()))
@@ -956,7 +984,105 @@ fn sdk_identity_for(root: Option<String>) -> Result<Option<String>> {
     })
 }
 
-const NIX_STORE: &str = "/nix/store";
+/// Refuse a link a Nix wrapper shapes.
+///
+/// A nixpkgs cc-wrapper driver, or a bintools-wrapper `ld` that any driver
+/// runs, adds link flags from [`NIX_LINK_ENVIRONMENT`], and on Darwin takes
+/// its SDK from `DEVELOPER_DIR` under its target salt, or a fallback of its
+/// own, rather than from `SDKROOT`. The linker identity covers none of it, so
+/// two shells that differ only there, such as `-liconv` resolving to two
+/// libiconv store paths, would share a link key, and a hit would restore a
+/// binary naming the other shell's store paths. Such a link is left
+/// unidentified, so it bypasses.
+///
+/// A link with no wrapper in it reads none of those variables: a driver that
+/// is no cc-wrapper, running the linker `-fuse-ld` names by absolute path,
+/// which is no bintools-wrapper either. Its variables are not refused. A
+/// linker the driver finds itself (no `-fuse-ld`) is the `ld` it names for
+/// `-print-prog-name=ld`, so the variables refuse it only when that `ld` is a
+/// bintools-wrapper, or when which one it is cannot be told. A linker named by
+/// a word in `-fuse-ld` is one the driver searches for itself, which may be a
+/// wrapper on `PATH`, so the variables still refuse it.
+fn refuse_nix_wrapped_link(
+    driver: &Path,
+    store: &Path,
+    fuse_ld: Option<&str>,
+    names: impl IntoIterator<Item = OsString>,
+) -> Result<()> {
+    let wrapper = crate::cc::nix_store_driver(driver, store)
+        .map_err(|reason| eyre::eyre!("{reason}"))?
+        .filter(|driver| driver.cc_wrapper);
+    if let Some(wrapper) = wrapper {
+        bail!(
+            "the linker driver {} is a Nix cc-wrapper, whose link reads variables and an SDK the linker identity does not cover",
+            wrapper.path.display()
+        );
+    }
+    if let Some(linker) = fuse_ld.map(Path::new).filter(|linker| linker.is_absolute()) {
+        if nix_bintools_wrapper(linker, store)? {
+            bail!(
+                "the linker {} is a Nix bintools-wrapper, whose link reads variables the linker identity does not cover",
+                linker.display()
+            );
+        }
+        return Ok(());
+    }
+    let link_variable = names.into_iter().find(|name| {
+        name.to_str().is_some_and(|name| {
+            NIX_LINK_ENVIRONMENT.iter().any(|family| {
+                name.strip_prefix(family)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+            })
+        })
+    });
+    let Some(name) = link_variable else {
+        return Ok(());
+    };
+    if fuse_ld.is_none()
+        && !driver_runs_bintools_wrapper(driver, store).wrap_err_with(|| {
+            format!(
+                "{} is set, and a Nix wrapper's link reads it; which linker the driver runs could not be told",
+                name.to_string_lossy()
+            )
+        })?
+    {
+        return Ok(());
+    }
+    bail!(
+        "{} is set, and a Nix wrapper's link reads it, which the linker identity does not cover",
+        name.to_string_lossy()
+    );
+}
+
+/// Whether the `ld` a driver runs is a nixpkgs bintools-wrapper: the one it
+/// names for `-print-prog-name=ld`, or the one `PATH` finds when it names a
+/// bare word, exactly as the probe locates it.
+fn driver_runs_bintools_wrapper(driver: &Path, store: &Path) -> Result<bool> {
+    let named = PathBuf::from(
+        run(driver, &["-print-prog-name=ld"]).wrap_err("the linker driver named no linker")?,
+    );
+    let located = Located::program(OsStr::new("ld"), &named, None)
+        .wrap_err_with(|| format!("failed to find the linker `{}`", named.display()))?;
+    nix_bintools_wrapper(&located.path, store)
+}
+
+/// Whether `linker` resolves into a store entry that is a nixpkgs
+/// bintools-wrapper, which marks itself with `nix-support/orig-bintools`.
+fn nix_bintools_wrapper(linker: &Path, store: &Path) -> Result<bool> {
+    let path = std::fs::canonicalize(linker)
+        .wrap_err_with(|| format!("failed to resolve the linker {}", linker.display()))?;
+    let Some(entry) = path
+        .strip_prefix(store)
+        .ok()
+        .and_then(|rest| rest.components().next())
+    else {
+        return Ok(false);
+    };
+    let marker = store.join(entry).join("nix-support/orig-bintools");
+    marker
+        .try_exists()
+        .wrap_err_with(|| format!("failed to look for {}", marker.display()))
+}
 
 /// Identity of an SDK that `xcrun` cannot describe but that lives in a Nix
 /// store, which is what nixpkgs' `apple-sdk` puts in `SDKROOT`.

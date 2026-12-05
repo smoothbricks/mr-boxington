@@ -715,11 +715,19 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
         assert!(identity_for(None, None).is_err());
         return;
     }
-    if which::which("cc").is_err() {
-        return;
-    }
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("agent.sock");
+    // The child resolves `cc` from this directory alone, in a cleared environment: the driver
+    // under test is this stub, never the host's `cc` (a Nix cc-wrapper, refused
+    // before any identity lookup) and never a Nix link variable the parent's shell carries.
+    let programs = directory.path().join("bin");
+    std::fs::create_dir(&programs).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = programs.join("cc");
+        std::fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let agent = std::thread::spawn(move || {
@@ -777,6 +785,8 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
             "--nocapture",
         ])
         .current_dir(directory.path())
+        .env_clear()
+        .env("PATH", &programs)
         .env(CHILD, "1")
         .env("MBX_SOCKET", &socket)
         .env("LIBRARY_PATH", "/usr/lib/wsl/lib:")
@@ -792,4 +802,125 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
             &directory.path().canonicalize().unwrap()
         )))
     );
+}
+
+/// A link a Nix wrapper shapes reads link flags and an SDK the linker
+/// identity does not cover, so it is refused: a driver that is a nixpkgs
+/// cc-wrapper, and any variable of the wrapper's link families, under any
+/// role or target spelling. A compiler in the store that wraps nothing, a
+/// driver outside it, and Nix variables no link reads are not. Nor is a driver
+/// that is no cc-wrapper running an `ld` that is no bintools-wrapper: Xcode's
+/// driver and linker in a shell that carries a Nix stdenv's variables.
+#[cfg(unix)]
+#[test]
+fn a_link_a_nix_wrapper_shapes_is_not_identified() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let store = root.join("store");
+    let executable = |path: PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        path
+    };
+    let wrapped = executable(store.join("aaaa-clang-wrapper/bin/cc"));
+    std::fs::create_dir_all(store.join("aaaa-clang-wrapper/nix-support")).unwrap();
+    std::fs::write(
+        store.join("aaaa-clang-wrapper/nix-support/orig-cc"),
+        "/nix/store/bbbb-clang\n",
+    )
+    .unwrap();
+    let unwrapped = executable(store.join("bbbb-clang/bin/cc"));
+    let system = executable(root.join("usr/bin/cc"));
+    let refuse = |driver: &Path, names: &[&str]| {
+        refuse_nix_wrapped_link(driver, &store, None, names.iter().map(OsString::from))
+    };
+
+    assert!(refuse(&system, &[]).is_ok());
+    assert!(refuse(&unwrapped, &[]).is_ok());
+    let refusal = refuse(&wrapped, &[]).unwrap_err().to_string();
+    assert!(refusal.contains("Nix cc-wrapper"), "{refusal}");
+    for name in [
+        "NIX_LDFLAGS",
+        "NIX_LDFLAGS_BEFORE",
+        "NIX_LDFLAGS_HARDEN",
+        "NIX_CFLAGS_LINK_FOR_BUILD",
+        "NIX_DYNAMIC_LINKER_arm64_apple_darwin",
+        "NIX_BINTOOLS_WRAPPER_TARGET_HOST_arm64_apple_darwin",
+        "NIX_HARDENING_ENABLE",
+    ] {
+        let refusal = refuse(&system, &[name]).unwrap_err().to_string();
+        assert!(refusal.contains(name), "{name}: {refusal}");
+    }
+    for name in [
+        "NIX_SSL_CERT_FILE",
+        "NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_arm64_apple_darwin",
+        "NIX_LDFLAGSX",
+        "NIX_CFLAGS_COMPILE",
+    ] {
+        assert!(refuse(&system, &[name]).is_ok(), "{name}");
+    }
+
+    // A driver that is no cc-wrapper, running the linker `-fuse-ld` names by
+    // absolute path, which is no bintools-wrapper either: no wrapper is in the
+    // link, so the variables only a wrapper reads reach nothing.
+    let lld = executable(store.join("cccc-lld/bin/ld64.lld"));
+    let wrapped_ld = executable(store.join("dddd-bintools-wrapper/bin/ld"));
+    std::fs::create_dir_all(store.join("dddd-bintools-wrapper/nix-support")).unwrap();
+    std::fs::write(
+        store.join("dddd-bintools-wrapper/nix-support/orig-bintools"),
+        "/nix/store/eeee-cctools\n",
+    )
+    .unwrap();
+    let variables = ["NIX_LDFLAGS", "NIX_HARDENING_ENABLE"].map(OsString::from);
+    let lld_path = lld.to_str().unwrap();
+    assert!(
+        refuse_nix_wrapped_link(&unwrapped, &store, Some(lld_path), variables.clone()).is_ok(),
+        "an unwrapped driver and linker were refused for variables they never read"
+    );
+    // Any wrapper in the link still refuses: the driver, a wrapped linker, or a
+    // linker named by a word the driver resolves itself, which may be one.
+    let wrapped_ld_path = wrapped_ld.to_str().unwrap();
+    for (driver, fuse_ld) in [
+        (&wrapped, Some(lld_path)),
+        (&unwrapped, Some(wrapped_ld_path)),
+        (&unwrapped, Some("lld")),
+        (&unwrapped, None),
+    ] {
+        assert!(
+            refuse_nix_wrapped_link(driver, &store, fuse_ld, variables.clone()).is_err(),
+            "{} with -fuse-ld={fuse_ld:?} was not refused",
+            driver.display()
+        );
+    }
+
+    // A driver that is no cc-wrapper runs the `ld` it names: the variables
+    // reach its link only when that `ld` is a bintools-wrapper.
+    let naming = |name: &str, ld: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        let driver = root.join("bin").join(name);
+        std::fs::create_dir_all(driver.parent().unwrap()).unwrap();
+        std::fs::write(&driver, format!("#!/bin/sh\necho {}\n", ld.display())).unwrap();
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+        driver
+    };
+    let xcode_ld = executable(root.join("Xcode/usr/bin/ld"));
+    assert!(
+        refuse_nix_wrapped_link(
+            &naming("cc-xcode", &xcode_ld),
+            &store,
+            None,
+            variables.clone()
+        )
+        .is_ok(),
+        "a driver running an unwrapped ld was refused for variables only a wrapper reads"
+    );
+    let refusal = refuse_nix_wrapped_link(
+        &naming("cc-nix-ld", &wrapped_ld),
+        &store,
+        None,
+        variables.clone(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(refusal.contains("NIX_LDFLAGS"), "{refusal}");
 }
