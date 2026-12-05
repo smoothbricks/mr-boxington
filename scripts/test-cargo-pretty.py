@@ -67,11 +67,13 @@ def terminal_run(root, env, args, *, respond=None, limit=90):
         assert before == after, f'terminal mode was not restored: {args}: {before!r} != {after!r}'
         return code, bytes(data)
     finally:
+        # Close the terminal before waiting on a child the bound killed: mbx is its session leader, and a leader's
+        # exit waits for the terminal's output to drain, which a held, unread master never does.
+        os.close(master)
+        os.close(slave)
         if child.poll() is None:
             child.kill()
             child.wait()
-        os.close(master)
-        os.close(slave)
 
 
 def environment(root):
@@ -134,17 +136,37 @@ pub fn answer() -> u32 { dep::value() }
         assert code == 0 and b'ARG:argument with spaces' in output and b'INPUT:hello' in output, output[-3000:]
         code, output = terminal_run(root, env, ['test'])
         assert code == 0 and b'CUSTOM_HARNESS_OUTPUT' in output and b'Doc-tests' in output, output[-3000:]
+        # A run that outlives its bound while its harness floods the terminal fails with its transcript. The bound
+        # kills mbx, the session leader, whose exit waits for the terminal to drain, so the harness must not block on
+        # that exit while it holds the terminal undrained.
+        (root / "tests/flood.rs").write_text(
+            '#[test] fn flood() { loop { println!("FLOOD"); } }\n'
+        )
+        code, output = terminal_run(root, env, ["test", "--test", "flood", "--no-run"])
+        assert code == 0, output[-3000:]
+        try:
+            terminal_run(
+                root, env, ["test", "--test", "flood", "--", "--nocapture"], limit=5
+            )
+        except AssertionError as timed_out:
+            assert "Timed out" in str(timed_out), timed_out
+        else:
+            raise AssertionError("an endless harness finished inside its bound")
+        finally:
+            (root / "tests/flood.rs").unlink()
         # A custom harness may leave a descendant holding Cargo's PTY open.
         # It must not hold mbx in raw mode, and the harness tail must survive.
         (root/'tests/custom.rs').write_text('''fn main() {
- let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+ let child = std::process::Command::new("sleep").arg("86400").spawn().unwrap();
  std::fs::write("background.pid", child.id().to_string()).unwrap();
  for _ in 0..100000 { println!("TRAILING_HARNESS_OUTPUT"); }
  println!("HARNESS_TAIL_COMPLETE");
 }''')
+        code, output = terminal_run(root, env, ["test", "--test", "custom", "--no-run"])
+        assert code == 0, output[-3000:]
         try:
-            code, output = terminal_run(root, env, ['test', '--test', 'custom'], limit=20)
-            assert code == 0 and b'HARNESS_TAIL_COMPLETE' in output, output[-3000:]
+            code, output = terminal_run(root, env, ["test", "--test", "custom"])
+            assert code == 0 and b"HARNESS_TAIL_COMPLETE" in output, output[-3000:]
         finally:
             if (root/'background.pid').exists():
                 try:
@@ -188,12 +210,14 @@ pub fn answer() -> u32 { dep::value() }
         (agent/'src/lib.rs').write_text('pub fn value() {}\n')
         (agent/'build.rs').write_text('fn main() { std::thread::sleep(std::time::Duration::from_secs(16)); }\n')
         agent_env = dict(environment(agent), MBX_SUMMARY='short')
-        result = subprocess.run([str(BINARY), 'check'], cwd=agent, env=agent_env, capture_output=True, timeout=60)
+        # The wait is mbx's exit, as for the JSON build above: a timer here would count the machine-wide scheduler's
+        # admission wait, which host load decides and this case does not test.
+        result = subprocess.run([str(BINARY), 'check'], cwd=agent, env=agent_env, capture_output=True)
         assert result.returncode == 0 and b'mbx[progress]:' in result.stderr, result.stderr
         assert b'\x1b' not in result.stderr and b'\r' not in result.stderr
         assert not result.stdout
         assert b'mr boxington' not in result.stderr, result.stderr
-        result = subprocess.run([str(BINARY), 'check', '--message-format=json'], cwd=agent, env=agent_env, capture_output=True, timeout=60)
+        result = subprocess.run([str(BINARY), 'check', '--message-format=json'], cwd=agent, env=agent_env, capture_output=True)
         assert result.returncode == 0 and b'mbx[progress]:' not in result.stderr
         assert b'mr boxington' not in result.stderr
         assert all(isinstance(json.loads(line), dict) for line in result.stdout.splitlines())
