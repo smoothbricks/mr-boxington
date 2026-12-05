@@ -1,9 +1,10 @@
 use crate::uploads::{ConnectionUploads, UploadQueue, UploadSink};
 use crate::{
     ActionPrediction, ActionPromiseCompletion, ActionPromiseState, BlobLease, CacheDigest,
-    CacheDirectory, LocalActionCache, LocalCas, MAX_STAGED_BLOB_PACK_BYTES, ManifestPutOutcome,
-    RemoteActionResult, RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest,
-    blob_pack_chunk, canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
+    CacheDirectory, LocalActionCache, LocalCas, LocalPredictionIndex, MAX_STAGED_BLOB_PACK_BYTES,
+    ManifestPutOutcome, RemoteActionResult, RemoteCacheClient, RemoteCacheMode, RustcMetadata,
+    TaskActionManifest, blob_pack_chunk, canonical_json, is_remote_unreachable,
+    was_skipped_as_unreachable,
 };
 use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
@@ -39,12 +40,12 @@ pub use file_digest::{
     digest_file_validated,
 };
 pub use manifest::{
-    TASK_MANIFEST_GENERATION, generation_task_identity, is_task_identity, task_manifest_actions,
-    update_task_predictions_in_order as merge_task_action_predictions,
+    TASK_MANIFEST_GENERATION, TaskManifestOverflow, generation_task_identity, is_task_identity,
+    task_manifest_actions, update_task_predictions_in_order as merge_task_action_predictions,
 };
 use manifest::{
-    merge_task_manifests, near_task_manifest_byte_budget, task_manifest_dir,
-    update_task_predictions, validate_task_identity, validate_task_manifest,
+    exposed_predictions, merge_task_manifests, task_manifest_dir, update_task_predictions,
+    validate_task_identity, validate_task_manifest,
 };
 use stats::FirstUses;
 pub use stats::{AgentStats, CompilerStats, HitSourceStats};
@@ -64,6 +65,10 @@ const MAX_TASK_ACTION_PREDICTIONS: usize = 16 * 1024;
 /// 16 MiB limit so whatever is published can always be read back.
 const MAX_TASK_MANIFEST_BYTES: usize = 15 * 1024 * 1024;
 const TASK_ACTION_LRU_REFRESH_MARGIN: usize = MAX_TASK_ACTION_PREDICTIONS / 16;
+/// The oldest entries' share of the byte budget that a hit-only run refreshes,
+/// in the same proportion as the entry margin. A manifest of large predictions
+/// reaches its byte budget long before its entry cap.
+const TASK_MANIFEST_LRU_REFRESH_BYTE_MARGIN: usize = MAX_TASK_MANIFEST_BYTES / 16;
 /// Longest shim diagnostic the agent accepts, in bytes.
 const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 /// Most distinct shim diagnostics one session surfaces before going quiet.
@@ -363,6 +368,7 @@ pub type TaskLoader = dyn for<'a> Fn(&'a CacheAgent, &'a str) -> BoxFuture<'a, (
 pub struct CacheAgent {
     cas: LocalCas,
     actions: LocalActionCache,
+    predictions: LocalPredictionIndex,
     verified_blobs: Arc<Mutex<BTreeMap<CacheDigest, VerifiedBlob>>>,
     version: Arc<str>,
     write_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
@@ -588,6 +594,9 @@ struct TaskActionState {
     /// predictions an adapter recorded without a group.
     prefetched_groups: BTreeSet<(String, Option<String>)>,
     remote_etag: Option<String>,
+    /// The baseline's oldest entries the next pruning could retire; see
+    /// [`exposed_predictions`].
+    exposed: BTreeSet<CacheDigest>,
 }
 
 /// Match an invocation and, on the first match in its prefetch group, select
@@ -698,16 +707,19 @@ fn effective_task_updates(
         .collect()
 }
 
-/// Whether a hit-only run should still rewrite the manifest, moving its hits
-/// to the back of the durable LRU. Only near either bound, where the next run
-/// to record something will retire entries and should not take this run's.
+/// Whether a commit that only hit should still rewrite the manifest, moving
+/// what it hit to the back of the durable LRU order.
+///
+/// Only a hit among the entries the next pruning could retire changes what it
+/// retires. A hit anywhere else leaves the manifest as it was found, so a
+/// manifest held at its byte budget is not rewritten on every command.
 fn should_refresh_task_prediction_order(
-    predictions: &BTreeMap<CacheDigest, ActionPrediction>,
-    has_recorded: bool,
+    exposed: &BTreeSet<CacheDigest>,
+    recorded: &BTreeMap<CacheDigest, ActionPrediction>,
 ) -> bool {
-    has_recorded
-        && (predictions.len() >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
-            || near_task_manifest_byte_budget(predictions.values()))
+    recorded
+        .keys()
+        .any(|invocation| exposed.contains(invocation))
 }
 
 /// Choose the last remotely observed value for every prediction this run
@@ -1015,6 +1027,7 @@ impl CacheAgent {
         Self {
             cas: LocalCas::new(cache_dir.clone()),
             actions: LocalActionCache::new(cache_dir.clone()),
+            predictions: LocalPredictionIndex::new(cache_dir.clone()),
             verified_blobs: Arc::new(Mutex::new(BTreeMap::new())),
             version,
             write_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1395,6 +1408,10 @@ impl CacheAgent {
                 (manifest, None, inherited)
             }
         };
+        let exposed = match &manifest {
+            Some(manifest) => exposed_predictions(&manifest.predictions)?,
+            None => BTreeSet::new(),
+        };
         let mut state = if let Some(manifest) = manifest {
             let write_only_baseline = self.remote_mode.writes()
                 && !self.remote_mode.reads()
@@ -1411,6 +1428,7 @@ impl CacheAgent {
                 changed_predictions: BTreeMap::new(),
                 remote_predictions,
                 remote_manifest: remote_publication_base,
+                exposed,
                 remote_publication_needed: self.remote.is_some()
                     && self.remote_mode.writes()
                     && (remote_missing || inherited || write_only_baseline),
@@ -1642,9 +1660,8 @@ impl CacheAgent {
             if !state.baseline_loaded {
                 bail!("task action manifest baseline was not loaded");
             }
-            // A hit-only run leaves a comfortably bounded manifest as it found
-            // it. Refresh durable LRU order only near a cap, where it can
-            // affect the next pruning decision, or when this task identity
+            // A hit-only run leaves the manifest as it found it unless it hit
+            // an entry the next pruning could retire, or this task identity
             // still needs its first remote publication.
             debug!(
                 "committing {} changed of {} recorded predictions for {}",
@@ -1652,16 +1669,17 @@ impl CacheAgent {
                 state.pending_predictions.len(),
                 state.manifest
             );
-            let refresh_hit_order = should_refresh_task_prediction_order(
-                &state.predictions,
-                !state.pending_predictions.is_empty(),
-            );
+            let refresh_hit_order =
+                should_refresh_task_prediction_order(&state.exposed, &state.pending_predictions);
             if state.changed_predictions.is_empty()
                 && !refresh_hit_order
                 && !state.remote_publication_needed
             {
-                let completed = state.pending_predictions.values().cloned().collect();
+                let completed: Vec<ActionPrediction> =
+                    state.pending_predictions.values().cloned().collect();
                 runs.remove(run);
+                drop(runs);
+                self.index_predictions(&completed);
                 return Ok(completed);
             }
             state.clone()
@@ -1741,18 +1759,18 @@ impl CacheAgent {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        // Index every completed prediction before the manifest update can fail
+        // so no local manifest error ever skips the per-invocation fallback.
+        self.index_predictions(&completed);
         if write_only
             && state.changed_predictions.is_empty()
-            && !should_refresh_task_prediction_order(
-                &state.predictions,
-                !state.pending_predictions.is_empty(),
-            )
+            && !should_refresh_task_prediction_order(&state.exposed, &state.pending_predictions)
             && !state.remote_publication_needed
         {
             self.task_actions.lock().unwrap().remove(run);
             return Ok(completed);
         }
-        let (manifest, concurrent_updates) = {
+        let (manifest, concurrent_updates, retired) = {
             let _write_guard = self.manifest_write_lock.lock().unwrap();
             let _file_guard = self.lock_task_manifest(&task)?;
             let current_manifest = self.load_task_manifest(&task)?;
@@ -1771,12 +1789,42 @@ impl CacheAgent {
                 predictions,
             };
             validate_task_manifest(&manifest, &task)?;
-            if current_manifest.as_ref() != Some(&manifest) {
+            let retired: Vec<ActionPrediction> = if current_manifest.as_ref() != Some(&manifest) {
                 self.persist_task_manifest(&manifest)?;
-            }
-            (manifest, concurrent_updates)
+                current_manifest
+                    .map(|previous| {
+                        let kept: BTreeSet<&CacheDigest> = manifest
+                            .predictions
+                            .iter()
+                            .map(|prediction| &prediction.invocation)
+                            .collect();
+                        previous
+                            .predictions
+                            .into_iter()
+                            .filter(|prediction| !kept.contains(&prediction.invocation))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (manifest, concurrent_updates, retired)
         };
         self.task_actions.lock().unwrap().remove(run);
+        if !retired.is_empty() {
+            // Keep retired predictions whose action results still exist in the
+            // local per-invocation index; skip dangling entries so gc does not
+            // have to clean them up later.
+            let live_retired: Vec<ActionPrediction> = retired
+                .into_iter()
+                .filter(|prediction| {
+                    self.actions
+                        .path_for(&prediction.action)
+                        .is_ok_and(|path| path.exists())
+                })
+                .collect();
+            self.index_predictions(&live_retired);
+        }
         if self.remote_mode.writes() {
             // A manifest advertises the actions it predicts, so it must not
             // reach the remote cache before the results a reader would then go
@@ -1875,13 +1923,27 @@ impl CacheAgent {
                 fallbacks.retain(|invocation| !older_generation_only.contains(invocation));
             }
             let publication_base = write_only_remote.or(state.remote_manifest);
-            if let Some(remote) = publication_base {
-                manifest = merge_task_manifests(&task, remote, manifest, &required, &fallbacks)?;
-            }
-            match self
-                .put_remote_task_manifest(&task, manifest, state.remote_etag, &required, &fallbacks)
-                .await
-            {
+            let merged = match publication_base {
+                Some(remote) => {
+                    merge_task_manifests(&task, remote, manifest, &required, &fallbacks)
+                }
+                None => Ok(manifest),
+            };
+            let publish_result = match merged {
+                Ok(manifest) => {
+                    self.put_remote_task_manifest(
+                        &task,
+                        manifest,
+                        state.remote_etag,
+                        &required,
+                        &fallbacks,
+                    )
+                    .await
+                }
+                Err(error) if error.downcast_ref::<TaskManifestOverflow>().is_some() => Err(error),
+                Err(error) => return Err(error),
+            };
+            match publish_result {
                 Ok(remote_manifest) => {
                     let _write_guard = self.manifest_write_lock.lock().unwrap();
                     let reconciliation = (|| {
@@ -1920,7 +1982,23 @@ impl CacheAgent {
                     }
                 }
                 Err(error) => {
-                    if self.note_remote_failure(&error) {
+                    if let Some(overflow) = error.downcast_ref::<TaskManifestOverflow>() {
+                        // A manifest over the remote reader's budget stays local
+                        // rather than failing publication or counting as a remote
+                        // transport error.
+                        match overflow {
+                            TaskManifestOverflow::Bytes { bytes, limit, .. } => {
+                                warn!(
+                                    "keeping task action manifest local for {task}: {bytes} bytes exceeds the {limit}-byte remote publication budget"
+                                );
+                            }
+                            TaskManifestOverflow::Count { protected, limit } => {
+                                warn!(
+                                    "keeping task action manifest local for {task}: {protected} protected predictions exceed the {limit}-prediction remote publication budget"
+                                );
+                            }
+                        }
+                    } else if self.note_remote_failure(&error) {
                         warn!("remote task action manifest upload failed for {task}: {error}");
                     }
                 }
@@ -1973,15 +2051,19 @@ impl CacheAgent {
 
     fn persist_task_manifest(&self, manifest: &TaskActionManifest) -> Result<()> {
         let bytes = canonical_json(manifest)?;
-        fs::create_dir_all(self.manifest_dir.as_path())?;
-        let mut temporary =
-            crate::shared_tempfile_builder().tempfile_in(self.manifest_dir.as_path())?;
-        std::io::Write::write_all(temporary.as_file_mut(), &bytes)?;
-        temporary.as_file_mut().sync_all()?;
-        temporary
-            .persist(self.task_manifest_path(&manifest.task))
-            .map_err(|error| error.error)?;
+        crate::write_atomic(&self.task_manifest_path(&manifest.task), &bytes)?;
         Ok(())
+    }
+
+    fn index_predictions(&self, predictions: &[ActionPrediction]) {
+        for prediction in predictions {
+            if let Err(error) = self.predictions.store(prediction) {
+                debug!(
+                    "could not write prediction index for {}: {error}",
+                    prediction.invocation.hash
+                );
+            }
+        }
     }
 
     /// Read this session's generation of the remote manifest for `task`.
@@ -2101,12 +2183,21 @@ impl CacheAgent {
         manifest: &TaskActionManifest,
         addressed: &str,
     ) -> Result<Vec<u8>> {
-        if manifest.task == addressed {
-            return canonical_json(manifest);
+        let bytes = if manifest.task == addressed {
+            canonical_json(manifest)?
+        } else {
+            let mut manifest = manifest.clone();
+            manifest.task = addressed.to_owned();
+            canonical_json(&manifest)?
+        };
+        if bytes.len() > MAX_TASK_MANIFEST_BYTES {
+            bail!(TaskManifestOverflow::Bytes {
+                protected: manifest.predictions.len(),
+                bytes: bytes.len(),
+                limit: MAX_TASK_MANIFEST_BYTES,
+            });
         }
-        let mut manifest = manifest.clone();
-        manifest.task = addressed.to_owned();
-        canonical_json(&manifest)
+        Ok(bytes)
     }
 
     /// Read a task manifest without taking a transfer permit; the caller holds one.
@@ -3518,14 +3609,15 @@ impl CacheAgent {
         invocation.validate()?;
         let (prediction, prefetch) = {
             let mut tasks = self.task_actions.lock().unwrap();
-            let Some(state) = tasks.get_mut(task) else {
-                return Ok(AgentResponse::ActionPrediction { prediction: None });
-            };
-            activate_prediction_adapter(state, invocation)
+            match tasks.get_mut(task) {
+                Some(state) => activate_prediction_adapter(state, invocation),
+                None => (None, None),
+            }
         };
         if let Some(prefetch) = prefetch {
             self.spawn_prefetch_predictions(prefetch);
         }
+        let prediction = prediction.or_else(|| self.predictions.find(invocation));
         Ok(AgentResponse::ActionPrediction { prediction })
     }
 

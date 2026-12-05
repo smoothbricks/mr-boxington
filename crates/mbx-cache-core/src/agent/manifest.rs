@@ -1,10 +1,59 @@
 use super::prefetch::recorded_compiler_duration;
-use super::{MAX_TASK_ACTION_PREDICTIONS, MAX_TASK_MANIFEST_BYTES, TASK_ACTION_MANIFEST_VERSION};
+use super::{
+    MAX_TASK_ACTION_PREDICTIONS, MAX_TASK_MANIFEST_BYTES, TASK_ACTION_LRU_REFRESH_MARGIN,
+    TASK_ACTION_MANIFEST_VERSION, TASK_MANIFEST_LRU_REFRESH_BYTE_MARGIN,
+};
 use crate::{ActionPrediction, CacheDigest, TaskActionManifest, canonical_json};
 use eyre::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Each prediction's share of a serialized manifest: its canonical JSON and
+/// the separator after it.
+fn prediction_sizes(predictions: &[ActionPrediction]) -> Result<Vec<usize>> {
+    predictions
+        .iter()
+        .map(|prediction| Ok(canonical_json(prediction)?.len() + 1))
+        .collect()
+}
+
+/// The oldest predictions the next pruning could retire, oldest first.
+///
+/// Near the entry cap that is the oldest refresh-margin's worth of entries;
+/// near the byte budget, the oldest entries covering the byte refresh margin;
+/// near neither, none. Sizes are measured as pruning measures them.
+pub(super) fn exposed_predictions(
+    predictions: &[ActionPrediction],
+) -> Result<BTreeSet<CacheDigest>> {
+    let sizes = prediction_sizes(predictions)?;
+    let by_count =
+        if predictions.len() >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN {
+            TASK_ACTION_LRU_REFRESH_MARGIN
+        } else {
+            0
+        };
+    let total = TASK_MANIFEST_OVERHEAD_BYTES + sizes.iter().sum::<usize>();
+    let by_bytes = if total >= MAX_TASK_MANIFEST_BYTES - TASK_MANIFEST_LRU_REFRESH_BYTE_MARGIN {
+        let mut covered = 0;
+        sizes
+            .iter()
+            .take_while(|size| {
+                let before = covered;
+                covered += **size;
+                before < TASK_MANIFEST_LRU_REFRESH_BYTE_MARGIN
+            })
+            .count()
+    } else {
+        0
+    };
+    Ok(predictions
+        .iter()
+        .take(by_count.max(by_bytes))
+        .map(|prediction| prediction.invocation.clone())
+        .collect())
+}
 
 /// Whether `task` is a well-formed task action identity.
 ///
@@ -115,6 +164,66 @@ pub(super) fn validate_task_manifest(manifest: &TaskActionManifest, task: &str) 
     }
 }
 
+/// A task run whose protected predictions do not fit one task manifest.
+///
+/// Every prediction a run records is protected from pruning. Reaching the entry
+/// cap refuses the update everywhere; exceeding the serialized byte budget
+/// refuses merges destined for remote publication or cross-store import, while
+/// local commits keep the run's predictions on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskManifestOverflow {
+    /// More predictions are protected than a manifest may list.
+    Count {
+        /// Predictions that must be kept.
+        protected: usize,
+        /// Most predictions a manifest lists.
+        limit: usize,
+    },
+    /// The protected predictions serialize past the manifest's byte budget.
+    Bytes {
+        /// Predictions that must be kept.
+        protected: usize,
+        /// Serialized size of the manifest that keeps them.
+        bytes: usize,
+        /// The manifest's byte budget.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for TaskManifestOverflow {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count { protected, limit } => write!(
+                formatter,
+                "this task run contains too many action predictions: {protected} must be kept, and a task manifest lists at most {limit}"
+            ),
+            Self::Bytes {
+                protected,
+                bytes,
+                limit,
+            } => write!(
+                formatter,
+                "this task run contains too many action predictions: the {protected} it must keep serialize to {bytes} bytes, over the {limit}-byte task manifest budget"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TaskManifestOverflow {}
+
+/// How [`update_task_predictions_with_policy`] handles protected predictions
+/// whose serialized manifest still exceeds [`MAX_TASK_MANIFEST_BYTES`] after
+/// every unprotected entry has been retired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteBudgetOverflow {
+    /// Refuse with [`TaskManifestOverflow::Bytes`]. Used for manifests being
+    /// merged for remote publication or cross-store import.
+    Refuse,
+    /// Keep the protected entries locally so the run's predictions and GC roots
+    /// are preserved even when the manifest cannot be published remotely.
+    Keep,
+}
+
 /// Refresh preferred values at the back of the durable LRU, then retire the
 /// oldest unprotected history needed to keep the manifest bounded.
 ///
@@ -122,13 +231,19 @@ pub(super) fn validate_task_manifest(manifest: &TaskActionManifest, task: &str) 
 /// part of them takes them from the front of this run's block. They are placed
 /// least valuable first rather than in invocation order, so an overflow costs
 /// the compilations that are cheapest to lose, not an arbitrary subset.
+///
+/// Unprotected history is retired first under both the entry cap and
+/// [`MAX_TASK_MANIFEST_BYTES`]. If what remains is all protected and still
+/// exceeds the byte budget, the local manifest keeps it rather than refusing,
+/// while exceeding [`MAX_TASK_ACTION_PREDICTIONS`] still returns
+/// [`TaskManifestOverflow::Count`].
 pub(super) fn update_task_predictions(
     predictions: Vec<ActionPrediction>,
     updates: &BTreeMap<CacheDigest, ActionPrediction>,
     protected: &BTreeSet<CacheDigest>,
 ) -> Result<Vec<ActionPrediction>> {
     let updates = retirement_order(updates.values().cloned().collect())?;
-    update_task_predictions_in_order(predictions, updates, protected)
+    update_task_predictions_with_policy(predictions, updates, protected, ByteBudgetOverflow::Keep)
 }
 
 /// Order one run's predictions so that the first to be retired are those
@@ -177,32 +292,6 @@ fn serialized_prediction_bytes(prediction: &ActionPrediction) -> Result<usize> {
     Ok(canonical_json(prediction)?.len() + 1)
 }
 
-/// Whether a manifest holding `predictions` is close enough to
-/// [`MAX_TASK_MANIFEST_BYTES`] that the next run to record something will
-/// retire part of it.
-pub(super) fn near_task_manifest_byte_budget<'a>(
-    predictions: impl Iterator<Item = &'a ActionPrediction> + Clone,
-) -> bool {
-    let threshold = MAX_TASK_MANIFEST_BYTES - MAX_TASK_MANIFEST_BYTES / 16;
-    // Escaping at most doubles a payload, which is JSON text and so holds no
-    // raw control character other than whitespace, and the digests and field
-    // names around it take a few hundred bytes. That bound settles most
-    // manifests without serializing anything.
-    let upper_bound: usize = TASK_MANIFEST_OVERHEAD_BYTES
-        + predictions
-            .clone()
-            .map(|prediction| 2 * prediction.payload.len() + prediction.adapter.len() + 512)
-            .sum::<usize>();
-    if upper_bound < threshold {
-        return false;
-    }
-    TASK_MANIFEST_OVERHEAD_BYTES
-        + predictions
-            .map(|prediction| serialized_prediction_bytes(prediction).unwrap_or(0))
-            .sum::<usize>()
-        >= threshold
-}
-
 /// Append ordered task prediction updates and keep the manifest bounded.
 ///
 /// `predictions` and `updates` are ordered from oldest to newest. An update
@@ -213,11 +302,23 @@ pub(super) fn near_task_manifest_byte_budget<'a>(
 /// [`MAX_TASK_MANIFEST_BYTES`], returns an error.
 pub fn update_task_predictions_in_order(
     predictions: Vec<ActionPrediction>,
-    mut updates: Vec<ActionPrediction>,
+    updates: Vec<ActionPrediction>,
     protected: &BTreeSet<CacheDigest>,
 ) -> Result<Vec<ActionPrediction>> {
+    update_task_predictions_with_policy(predictions, updates, protected, ByteBudgetOverflow::Refuse)
+}
+
+fn update_task_predictions_with_policy(
+    predictions: Vec<ActionPrediction>,
+    mut updates: Vec<ActionPrediction>,
+    protected: &BTreeSet<CacheDigest>,
+    on_byte_overflow: ByteBudgetOverflow,
+) -> Result<Vec<ActionPrediction>> {
     if protected.len() > MAX_TASK_ACTION_PREDICTIONS {
-        bail!("this task run contains too many action predictions");
+        bail!(TaskManifestOverflow::Count {
+            protected: protected.len(),
+            limit: MAX_TASK_ACTION_PREDICTIONS,
+        });
     }
     let mut update_invocations = BTreeSet::new();
     updates = updates
@@ -244,12 +345,11 @@ pub fn update_task_predictions_in_order(
     }
     // The count bound alone does not bound the serialized size, because a
     // payload is adapter-defined. The remote reader refuses anything over its
-    // own byte limit, so retire the oldest unprotected entries until what is
-    // published fits.
-    let sizes = kept
-        .iter()
-        .map(serialized_prediction_bytes)
-        .collect::<Result<Vec<_>>>()?;
+    // own byte limit, so retire the oldest unprotected entries until the
+    // manifest fits. When only protected entries remain and still exceed the
+    // budget, `on_byte_overflow` decides whether to refuse (for publication or
+    // import) or keep them locally.
+    let sizes = prediction_sizes(&kept)?;
     let mut total: usize = TASK_MANIFEST_OVERHEAD_BYTES + sizes.iter().sum::<usize>();
     if total > MAX_TASK_MANIFEST_BYTES {
         let mut retained = Vec::with_capacity(kept.len());
@@ -261,7 +361,14 @@ pub fn update_task_predictions_in_order(
             }
         }
         if total > MAX_TASK_MANIFEST_BYTES {
-            bail!("this task run contains too many action predictions");
+            match on_byte_overflow {
+                ByteBudgetOverflow::Refuse => bail!(TaskManifestOverflow::Bytes {
+                    protected: retained.len(),
+                    bytes: total,
+                    limit: MAX_TASK_MANIFEST_BYTES,
+                }),
+                ByteBudgetOverflow::Keep => {}
+            }
         }
         kept = retained;
     }

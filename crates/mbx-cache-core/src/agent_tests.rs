@@ -3331,6 +3331,164 @@ async fn a_local_only_hit_below_the_refresh_margin_does_not_reorder_the_manifest
 }
 
 #[tokio::test]
+async fn a_hit_near_the_byte_budget_survives_the_next_eviction() {
+    // A manifest can fill its byte budget long before it fills its entry cap.
+    // A hit-only run in that state must still move its hit to the back of the
+    // durable LRU, or the next run that adds entries evicts the hit as oldest.
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "e".repeat(64);
+    let prediction = |label: String| {
+        let invocation = CacheDigest::blake3(label.as_bytes());
+        ActionPrediction {
+            action: CacheDigest::blake3(invocation.hash.as_bytes()),
+            invocation,
+            adapter: "rustc".into(),
+            payload: format!("\"{}\"", "x".repeat(4096)),
+        }
+    };
+    let serialized = |predictions: &[ActionPrediction]| {
+        canonical_json(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: predictions.to_vec(),
+        })
+        .unwrap()
+        .len()
+    };
+    // Every entry serializes to the same length, so filling the budget to
+    // within a couple of entries is arithmetic rather than a guess.
+    let entry_bytes = canonical_json(&prediction("probe".into())).unwrap().len() + 1;
+    let baseline: Vec<_> = (0..MAX_TASK_MANIFEST_BYTES / entry_bytes - 2)
+        .map(|index| prediction(format!("baseline {index}")))
+        .collect();
+    let bytes = serialized(&baseline);
+    assert!(baseline.len() < MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN);
+    assert!(bytes <= MAX_TASK_MANIFEST_BYTES);
+    assert!(bytes > MAX_TASK_MANIFEST_BYTES - MAX_TASK_MANIFEST_BYTES / 16);
+
+    let seed = CacheAgent::new(&cache, "test-version");
+    seed.persist_task_manifest(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: baseline.clone(),
+    })
+    .unwrap();
+
+    // The first run hits only the oldest entry.
+    let hit = baseline[0].clone();
+    let first = CacheAgent::new(&cache, "test-version");
+    let first_run = first.begin_task(&task).await.unwrap();
+    assert!(matches!(
+        first
+            .respond(AgentRequest::RecordActionPrediction {
+                task: first_run.clone(),
+                prediction: hit.clone(),
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    first.commit_task(&first_run).await.unwrap();
+
+    // The second run adds entries that do not fit, so the budget must retire
+    // the oldest untouched history to make room.
+    let second = CacheAgent::new(&cache, "test-version");
+    let second_run = second.begin_task(&task).await.unwrap();
+    let added: Vec<_> = (0..5)
+        .map(|index| prediction(format!("added {index}")))
+        .collect();
+    for recorded in &added {
+        assert!(matches!(
+            second
+                .respond(AgentRequest::RecordActionPrediction {
+                    task: second_run.clone(),
+                    prediction: recorded.clone(),
+                })
+                .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+    second.commit_task(&second_run).await.unwrap();
+
+    let manifest = second.load_task_manifest(&task).unwrap().unwrap();
+    assert!(serialized(&manifest.predictions) <= MAX_TASK_MANIFEST_BYTES);
+    assert!(
+        manifest.predictions.contains(&hit),
+        "the entry hit in the first run was evicted as the oldest"
+    );
+    for recorded in &added {
+        assert!(manifest.predictions.contains(recorded));
+    }
+    let evicted: Vec<_> = baseline
+        .iter()
+        .filter(|prediction| !manifest.predictions.contains(prediction))
+        .collect();
+    assert!(!evicted.is_empty(), "the budget never forced an eviction");
+    let oldest_untouched: Vec<_> = baseline[1..=evicted.len()].iter().collect();
+    assert!(
+        evicted == oldest_untouched,
+        "evicted {} entries, not the oldest untouched ones",
+        evicted.len()
+    );
+}
+
+#[tokio::test]
+async fn a_hit_outside_the_exposed_margin_leaves_a_full_manifest_unwritten() {
+    // A manifest at its byte budget is 15 MiB. A hit on an entry the next
+    // pruning cannot reach changes nothing that pruning decides, so the
+    // manifest is left exactly as it was found.
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "f".repeat(64);
+    let prediction = |index: usize| {
+        let invocation = CacheDigest::blake3(format!("baseline {index}").as_bytes());
+        ActionPrediction {
+            action: CacheDigest::blake3(invocation.hash.as_bytes()),
+            invocation,
+            adapter: "rustc".into(),
+            payload: format!("\"{}\"", "x".repeat(4096)),
+        }
+    };
+    let entry_bytes = canonical_json(&prediction(0)).unwrap().len() + 1;
+    let baseline: Vec<_> = (0..MAX_TASK_MANIFEST_BYTES / entry_bytes - 2)
+        .map(prediction)
+        .collect();
+    let seed = CacheAgent::new(&cache, "test-version");
+    seed.persist_task_manifest(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: baseline.clone(),
+    })
+    .unwrap();
+    let manifest_path = seed.task_manifest_path(&task);
+    let before = fs::read(&manifest_path).unwrap();
+    let written = fs::metadata(&manifest_path).unwrap();
+
+    let agent = CacheAgent::new(&cache, "test-version");
+    let run = agent.begin_task(&task).await.unwrap();
+    let newest = baseline.last().unwrap().clone();
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: newest.clone(),
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    assert_eq!(agent.commit_task_actions(&run).await.unwrap(), vec![newest]);
+
+    assert_eq!(fs::read(&manifest_path).unwrap(), before);
+    let unchanged = fs::metadata(&manifest_path).unwrap();
+    assert_eq!(unchanged.modified().unwrap(), written.modified().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(unchanged.ino(), written.ino(), "the manifest was replaced");
+    }
+}
+
+#[tokio::test]
 async fn a_refused_prediction_reports_the_constraint_the_shim_should_print() {
     // The shim prints whatever this error says. "invalid action prediction"
     // on its own left an oversized payload from one crate looking identical
@@ -5267,53 +5425,110 @@ fn timed_prediction(label: &str, duration_ns: u64, payload_bytes: usize) -> Acti
 }
 
 #[test]
-fn hit_only_commits_refresh_order_only_near_the_prediction_limit() {
-    let threshold = MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN;
-    let small = |count: usize| {
-        predictions_by_invocation(
-            (0..count).map(|index| timed_prediction(&format!("small {index}"), 1, 0)),
-        )
+fn hit_only_commits_refresh_order_only_for_an_exposed_hit() {
+    let prediction = |index: usize, payload: usize| {
+        let invocation = CacheDigest::blake3(&index.to_le_bytes());
+        ActionPrediction {
+            action: CacheDigest::blake3(invocation.hash.as_bytes()),
+            invocation,
+            adapter: "rustc".into(),
+            payload: format!("\"{}\"", "x".repeat(payload)),
+        }
+    };
+    let invocations = |predictions: &[ActionPrediction]| -> Vec<CacheDigest> {
+        predictions
+            .iter()
+            .map(|prediction| prediction.invocation.clone())
+            .collect()
     };
 
-    assert!(!should_refresh_task_prediction_order(
-        &small(threshold - 1),
-        true
-    ));
+    // Far from both bounds nothing is exposed.
+    let small: Vec<_> = (0..100).map(|index| prediction(index, 16)).collect();
+    assert!(exposed_predictions(&small).unwrap().is_empty());
+
+    // Near the entry cap, the oldest margin of entries.
+    let many: Vec<_> = (0..MAX_TASK_ACTION_PREDICTIONS)
+        .map(|index| prediction(index, 16))
+        .collect();
+    let exposed = exposed_predictions(&many).unwrap();
+    assert_eq!(exposed.len(), TASK_ACTION_LRU_REFRESH_MARGIN);
+    assert!(
+        invocations(&many[..TASK_ACTION_LRU_REFRESH_MARGIN])
+            .iter()
+            .all(|invocation| exposed.contains(invocation))
+    );
+
+    // Near the byte budget with few entries, the oldest entries covering the
+    // byte margin, and nothing newer.
+    let large: Vec<_> = (0..3_700).map(|index| prediction(index, 4096)).collect();
+    let exposed = exposed_predictions(&large).unwrap();
+    let entry = canonical_json(&large[0]).unwrap().len() + 1;
+    assert_eq!(
+        exposed.len(),
+        TASK_MANIFEST_LRU_REFRESH_BYTE_MARGIN.div_ceil(entry)
+    );
+    assert!(exposed.contains(&large[0].invocation));
+    assert!(!exposed.contains(&large[3_699].invocation));
+
+    let recorded = |prediction: &ActionPrediction| {
+        BTreeMap::from([(prediction.invocation.clone(), prediction.clone())])
+    };
     assert!(should_refresh_task_prediction_order(
-        &small(threshold),
-        true
+        &exposed,
+        &recorded(&large[0])
     ));
     assert!(!should_refresh_task_prediction_order(
-        &small(MAX_TASK_ACTION_PREDICTIONS),
-        false
+        &exposed,
+        &recorded(&large[3_699])
+    ));
+    assert!(!should_refresh_task_prediction_order(
+        &exposed,
+        &BTreeMap::new()
     ));
 }
 
 /// Far below the entry limit, a manifest of large predictions reaches the
 /// byte budget first, and the next run to record anything retires entries.
-/// A run that only hit must then still move its hits out of the way.
+/// A run that hits an exposed entry must then still move its hits out of the way.
 #[test]
 fn hit_only_commits_refresh_order_near_the_byte_budget() {
-    let large = |count: usize| {
-        predictions_by_invocation(
-            (0..count).map(|index| timed_prediction(&format!("large {index}"), 1, 200 * 1024)),
-        )
+    let large = |count: usize| -> Vec<ActionPrediction> {
+        (0..count)
+            .map(|index| timed_prediction(&format!("large {index}"), 1, 200 * 1024))
+            .collect()
     };
     // About 10 MiB and about 15 MiB serialized.
-    assert!(!should_refresh_task_prediction_order(&large(50), true));
-    assert!(should_refresh_task_prediction_order(&large(76), true));
-    assert!(!should_refresh_task_prediction_order(&large(76), false));
+    let small_list = large(50);
+    assert!(exposed_predictions(&small_list).unwrap().is_empty());
+    let big_list = large(76);
+    let big_exposed = exposed_predictions(&big_list).unwrap();
+    assert!(!big_exposed.is_empty());
+    assert!(should_refresh_task_prediction_order(
+        &big_exposed,
+        &predictions_by_invocation([big_list[0].clone()])
+    ));
+    assert!(!should_refresh_task_prediction_order(
+        &big_exposed,
+        &BTreeMap::new()
+    ));
 
     // Payloads under half the budget can still fill it once every quote in
     // them is escaped and each entry's digests are added.
-    let escaped = predictions_by_invocation((0..1000).map(|index| {
-        let mut prediction = timed_prediction(&format!("escaped {index}"), 1, 0);
-        prediction.payload = format!(r#"["{}"]"#, r#"\""#.repeat(3650));
-        prediction
-    }));
-    let payload_bytes: usize = escaped.values().map(|p| p.payload.len()).sum();
+    let escaped: Vec<_> = (0..1000)
+        .map(|index| {
+            let mut prediction = timed_prediction(&format!("escaped {index}"), 1, 0);
+            prediction.payload = format!(r#"["{}"]"#, r#"\""#.repeat(3650));
+            prediction
+        })
+        .collect();
+    let payload_bytes: usize = escaped.iter().map(|p| p.payload.len()).sum();
     assert!(payload_bytes < MAX_TASK_MANIFEST_BYTES / 2);
-    assert!(should_refresh_task_prediction_order(&escaped, true));
+    let escaped_exposed = exposed_predictions(&escaped).unwrap();
+    assert!(!escaped_exposed.is_empty());
+    assert!(should_refresh_task_prediction_order(
+        &escaped_exposed,
+        &predictions_by_invocation([escaped[0].clone()])
+    ));
 }
 
 #[test]
@@ -7538,7 +7753,107 @@ fn task_predictions_protected_beyond_the_byte_budget_are_refused() {
         .map(|prediction| prediction.invocation.clone())
         .collect();
 
-    assert!(merge_task_action_predictions(predictions, Vec::new(), &protected).is_err());
+    let error = merge_task_action_predictions(predictions, Vec::new(), &protected).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<TaskManifestOverflow>(),
+            Some(TaskManifestOverflow::Bytes {
+                protected: 5000,
+                bytes,
+                limit: MAX_TASK_MANIFEST_BYTES,
+            }) if *bytes > MAX_TASK_MANIFEST_BYTES
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn local_task_predictions_retire_unprotected_history_and_keep_protected_beyond_byte_budget() {
+    let make_prediction = |tag: &[u8], payload: String| {
+        let invocation = CacheDigest::blake3(tag);
+        ActionPrediction {
+            action: CacheDigest::blake3(invocation.hash.as_bytes()),
+            invocation,
+            adapter: "rustc".into(),
+            payload,
+        }
+    };
+    let history = vec![
+        make_prediction(b"unprotected-old-1", "{}".into()),
+        make_prediction(b"unprotected-old-2", "{}".into()),
+    ];
+    let protected_predictions: Vec<_> = (0..5000usize)
+        .map(|index| make_prediction(&index.to_le_bytes(), format!("\"{}\"", "x".repeat(4096))))
+        .collect();
+    let updates: BTreeMap<_, _> = protected_predictions
+        .iter()
+        .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
+        .collect();
+    let protected: BTreeSet<_> = updates.keys().cloned().collect();
+
+    let kept = update_task_predictions(history.clone(), &updates, &protected).unwrap();
+
+    assert_eq!(kept.len(), protected_predictions.len());
+    for retired in &history {
+        assert!(
+            !kept
+                .iter()
+                .any(|prediction| prediction.invocation == retired.invocation),
+            "unprotected history should be retired before keeping over-budget protected entries"
+        );
+    }
+    let kept_invocations: BTreeSet<_> = kept
+        .iter()
+        .map(|prediction| prediction.invocation.clone())
+        .collect();
+    assert_eq!(kept_invocations, protected);
+
+    // The public ordered merge (used by remote merges and store imports) still
+    // refuses protected sets that exceed the byte budget.
+    let error =
+        merge_task_action_predictions(history, protected_predictions, &protected).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<TaskManifestOverflow>(),
+            Some(TaskManifestOverflow::Bytes {
+                protected: 5000,
+                bytes,
+                limit: MAX_TASK_MANIFEST_BYTES,
+            }) if *bytes > MAX_TASK_MANIFEST_BYTES
+        ),
+        "{error}"
+    );
+
+    // The entry-count cap still refuses on the local path as well.
+    let too_many: BTreeSet<_> = (0..=MAX_TASK_ACTION_PREDICTIONS)
+        .map(|index| CacheDigest::blake3(&index.to_le_bytes()))
+        .collect();
+    let error = update_task_predictions(Vec::new(), &BTreeMap::new(), &too_many).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TaskManifestOverflow>(),
+        Some(&TaskManifestOverflow::Count {
+            protected: MAX_TASK_ACTION_PREDICTIONS + 1,
+            limit: MAX_TASK_ACTION_PREDICTIONS,
+        }),
+        "{error}"
+    );
+}
+
+#[test]
+fn task_predictions_protected_beyond_the_entry_limit_are_refused() {
+    let protected: BTreeSet<_> = (0..=MAX_TASK_ACTION_PREDICTIONS)
+        .map(|index| CacheDigest::blake3(&index.to_le_bytes()))
+        .collect();
+
+    let error = merge_task_action_predictions(Vec::new(), Vec::new(), &protected).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TaskManifestOverflow>(),
+        Some(&TaskManifestOverflow::Count {
+            protected: MAX_TASK_ACTION_PREDICTIONS + 1,
+            limit: MAX_TASK_ACTION_PREDICTIONS,
+        }),
+        "{error}"
+    );
 }
 
 #[test]
@@ -9251,4 +9566,573 @@ async fn a_store_short_of_its_reserve_refuses_objects_and_warns_once() {
     assert!(message.contains(&cache.display().to_string()), "{message}");
     assert!(message.contains("2.0 GiB reserve"), "{message}");
     assert!(message.contains("gc.store_reserve_size"), "{message}");
+}
+
+#[tokio::test]
+async fn sibling_task_without_manifest_or_fallback_finds_recorded_prediction() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task_a = "a".repeat(64);
+    let task_b = "b".repeat(64);
+    let invocation = CacheDigest::blake3(b"sibling invocation");
+    let prediction = ActionPrediction {
+        invocation: invocation.clone(),
+        action: CacheDigest::blake3(b"sibling action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+
+    let seed = CacheAgent::new(&cache, "test-version");
+    let run_a = seed.begin_task(&task_a).await.unwrap();
+    assert!(matches!(
+        seed.respond(AgentRequest::RecordActionPrediction {
+            task: run_a.clone(),
+            prediction: prediction.clone(),
+        })
+        .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    seed.commit_task(&run_a).await.unwrap();
+
+    let sibling = CacheAgent::new(&cache, "test-version");
+    let run_b = sibling.begin_task(&task_b).await.unwrap();
+    let response = sibling
+        .respond(AgentRequest::FindActionPrediction {
+            task: run_b,
+            invocation,
+        })
+        .await;
+    assert!(
+        matches!(
+            &response,
+            AgentResponse::ActionPrediction {
+                prediction: Some(found)
+            } if *found == prediction
+        ),
+        "expected sibling task to find prediction from local index, got {response:?}"
+    );
+}
+
+#[tokio::test]
+async fn prediction_index_backfills_legacy_stores_skips_unchanged_writes_and_keeps_latest() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task_a = "a".repeat(64);
+    let task_b = "b".repeat(64);
+    let invocation = CacheDigest::blake3(b"backfill invocation");
+    let initial = ActionPrediction {
+        invocation: invocation.clone(),
+        action: CacheDigest::blake3(b"initial action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    let updated = ActionPrediction {
+        invocation: invocation.clone(),
+        action: CacheDigest::blake3(b"updated action"),
+        adapter: "rustc".into(),
+        payload: "{\"v\":2}".into(),
+    };
+
+    // Simulate a store that predates the per-invocation index: only the task
+    // manifest is on disk.
+    let legacy = CacheAgent::new(&cache, "test-version");
+    legacy
+        .persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task_a.clone(),
+            predictions: vec![initial.clone()],
+        })
+        .unwrap();
+    let index = LocalPredictionIndex::new(&cache);
+    let index_path = index.path_for(&invocation).unwrap();
+    assert!(!index_path.exists());
+
+    // A hit-only run recording the same prediction backfills the missing index
+    // entry without rewriting the manifest.
+    let first_hit = CacheAgent::new(&cache, "test-version");
+    let run = first_hit.begin_task(&task_a).await.unwrap();
+    assert!(matches!(
+        first_hit
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: initial.clone(),
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    first_hit.commit_task(&run).await.unwrap();
+    assert_eq!(index.find(&invocation), Some(initial.clone()));
+
+    // Backdate mtime so we can verify a second hit recording the exact same
+    // prediction performs no write at all.
+    let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&index_path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(earlier))
+        .unwrap();
+    let second_hit = CacheAgent::new(&cache, "test-version");
+    let run = second_hit.begin_task(&task_a).await.unwrap();
+    assert!(matches!(
+        second_hit
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: initial.clone(),
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    second_hit.commit_task(&run).await.unwrap();
+    assert_eq!(
+        fs::metadata(&index_path).unwrap().modified().unwrap(),
+        earlier,
+        "recording an unchanged prediction must not rewrite the index file"
+    );
+
+    // Recording a newer prediction for the same invocation overwrites the
+    // index entry so the latest recorded prediction wins.
+    let updater = CacheAgent::new(&cache, "test-version");
+    let run = updater.begin_task(&task_a).await.unwrap();
+    assert!(matches!(
+        updater
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: updated.clone(),
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    updater.commit_task(&run).await.unwrap();
+    let sibling = CacheAgent::new(&cache, "test-version");
+    let run_b = sibling.begin_task(&task_b).await.unwrap();
+    assert!(matches!(
+        sibling
+            .respond(AgentRequest::FindActionPrediction {
+                task: run_b,
+                invocation,
+            })
+            .await,
+        AgentResponse::ActionPrediction {
+            prediction: Some(found)
+        } if found == updated
+    ));
+}
+
+#[tokio::test]
+async fn prediction_evicted_from_manifest_is_found_via_local_index_and_corrupt_entry_is_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "a".repeat(64);
+    let evicted = ActionPrediction {
+        invocation: CacheDigest::blake3(b"rare cross build script"),
+        action: CacheDigest::blake3(b"rare action"),
+        adapter: "build-script".into(),
+        payload: "{}".into(),
+    };
+    let kept = ActionPrediction {
+        invocation: CacheDigest::blake3(b"frequent crate"),
+        action: CacheDigest::blake3(b"frequent action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+
+    let seed = CacheAgent::new(&cache, "test-version");
+    let run = seed.begin_task(&task).await.unwrap();
+    for prediction in [&evicted, &kept] {
+        assert!(matches!(
+            seed.respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: prediction.clone(),
+            })
+            .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+    seed.commit_task(&run).await.unwrap();
+
+    // Simulate LRU eviction dropping `evicted` from the task manifest while
+    // keeping `kept`.
+    seed.persist_task_manifest(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: vec![kept],
+    })
+    .unwrap();
+
+    let reader = CacheAgent::new(&cache, "test-version");
+    let run = reader.begin_task(&task).await.unwrap();
+    assert!(matches!(
+        reader
+            .respond(AgentRequest::FindActionPrediction {
+                task: run.clone(),
+                invocation: evicted.invocation.clone(),
+            })
+            .await,
+        AgentResponse::ActionPrediction {
+            prediction: Some(found)
+        } if found == evicted
+    ));
+
+    // A corrupt index entry answers None rather than failing the lookup.
+    let index_path = LocalPredictionIndex::new(&cache)
+        .path_for(&evicted.invocation)
+        .unwrap();
+    fs::write(&index_path, b"not valid json").unwrap();
+    assert!(matches!(
+        reader
+            .respond(AgentRequest::FindActionPrediction {
+                task: run,
+                invocation: evicted.invocation,
+            })
+            .await,
+        AgentResponse::ActionPrediction { prediction: None }
+    ));
+}
+
+#[tokio::test]
+async fn local_prediction_index_hit_does_not_trigger_adapter_prefetch() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("reader");
+    let mut server = mockito::Server::new_async().await;
+    let task = "b".repeat(64);
+    let manifest_prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"manifest rustc"),
+        action: CacheDigest::blake3(b"manifest rustc action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    let indexed_prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"sibling rustc"),
+        action: CacheDigest::blake3(b"sibling rustc action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    LocalPredictionIndex::new(&cache)
+        .store(&indexed_prediction)
+        .unwrap();
+
+    let manifest_bytes = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: vec![manifest_prediction],
+    })
+    .unwrap();
+    let manifest_etag = blake3::hash(&manifest_bytes).to_hex().to_string();
+    let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    let manifest = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(200)
+        .with_header("etag", &format!("\"{manifest_etag}\""))
+        .with_body(manifest_bytes)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = remote_agent(&server, cache, RemoteCacheMode::ReadOnly);
+
+    let run = agent.begin_task_on_prediction(&task).await.unwrap();
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::FindActionPrediction {
+                task: run,
+                invocation: indexed_prediction.invocation.clone(),
+            })
+            .await,
+        AgentResponse::ActionPrediction {
+            prediction: Some(found)
+        } if found == indexed_prediction
+    ));
+    agent.wait_for_prefetches().await;
+
+    manifest.assert_async().await;
+    assert_eq!(agent.stats().prefetch_runs, 0);
+}
+
+#[tokio::test]
+async fn a_run_over_the_manifest_byte_budget_is_recorded_and_indexed_locally() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "a".repeat(64);
+    let other_task = "b".repeat(64);
+    let predictions: Vec<_> = (0..5000usize)
+        .map(|index| {
+            let invocation = CacheDigest::blake3(&index.to_le_bytes());
+            ActionPrediction {
+                action: CacheDigest::blake3(invocation.hash.as_bytes()),
+                invocation,
+                adapter: "rustc".into(),
+                payload: format!("\"{}\"", "x".repeat(4096)),
+            }
+        })
+        .collect();
+    let serialized_bytes = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: predictions.clone(),
+    })
+    .unwrap()
+    .len();
+    assert!(
+        serialized_bytes > usize::try_from(crate::MAX_REMOTE_JSON_BYTES).unwrap(),
+        "fixture must exceed the remote JSON reader limit"
+    );
+
+    let agent = CacheAgent::new(&cache, "test-version");
+    let run = agent.begin_task(&task).await.unwrap();
+    for prediction in &predictions {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordActionPrediction {
+                    task: run.clone(),
+                    prediction: prediction.clone(),
+                })
+                .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+
+    let completed = agent.commit_task_actions(&run).await.unwrap();
+    assert_eq!(completed.len(), predictions.len());
+
+    let expected_actions: BTreeSet<_> = predictions
+        .iter()
+        .map(|prediction| prediction.action.clone())
+        .collect();
+    let persisted_actions = task_manifest_actions(&cache, &task).unwrap();
+    assert_eq!(persisted_actions.len(), predictions.len());
+    assert_eq!(
+        persisted_actions.into_iter().collect::<BTreeSet<_>>(),
+        expected_actions
+    );
+
+    // A fresh agent answers a lookup for one of the recorded predictions under
+    // a different task identity via the local per-invocation prediction index.
+    let probe = &predictions[0];
+    let fresh = CacheAgent::new(&cache, "test-version");
+    let other_run = fresh.begin_task(&other_task).await.unwrap();
+    let found = fresh
+        .respond(AgentRequest::FindActionPrediction {
+            task: other_run,
+            invocation: probe.invocation.clone(),
+        })
+        .await;
+    assert!(
+        matches!(
+            &found,
+            AgentResponse::ActionPrediction {
+                prediction: Some(prediction)
+            } if prediction == probe
+        ),
+        "expected fresh agent to find prediction in local index, got {found:?}"
+    );
+
+    // A write-only remote agent does not publish an over-budget manifest when
+    // no remote manifest exists yet, and does not count it as a remote failure.
+    let mut server = mockito::Server::new_async().await;
+    let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    let missing_remote = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    let skipped_put = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let remote_writer = remote_agent(&server, cache.clone(), RemoteCacheMode::WriteOnly);
+    let remote_run = remote_writer.begin_task_on_prediction(&task).await.unwrap();
+    for prediction in &predictions {
+        assert!(matches!(
+            remote_writer
+                .respond(AgentRequest::RecordActionPrediction {
+                    task: remote_run.clone(),
+                    prediction: prediction.clone(),
+                })
+                .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+    let remote_completed = remote_writer
+        .commit_task_actions(&remote_run)
+        .await
+        .unwrap();
+    assert_eq!(remote_completed.len(), predictions.len());
+    missing_remote.assert_async().await;
+    skipped_put.assert_async().await;
+    assert_eq!(remote_writer.stats().remote_failures, 0);
+
+    // A remote base merge that would overflow the byte budget also stays local
+    // without publishing or counting a remote failure.
+    let mut base_server = mockito::Server::new_async().await;
+    let remote_base_manifest = TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: seeded_predictions(&["remote base"]),
+    };
+    let remote_base_bytes = canonical_json(&remote_base_manifest).unwrap();
+    let remote_base_etag = blake3::hash(&remote_base_bytes).to_hex().to_string();
+    let existing_remote = base_server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(200)
+        .with_header("etag", &format!("\"{remote_base_etag}\""))
+        .with_body(remote_base_bytes)
+        .expect(1)
+        .create_async()
+        .await;
+    let skipped_merge_put = base_server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let merge_writer = remote_agent(&base_server, cache.clone(), RemoteCacheMode::WriteOnly);
+    let merge_run = merge_writer.begin_task_on_prediction(&task).await.unwrap();
+    for prediction in &predictions {
+        assert!(matches!(
+            merge_writer
+                .respond(AgentRequest::RecordActionPrediction {
+                    task: merge_run.clone(),
+                    prediction: prediction.clone(),
+                })
+                .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+    let merge_completed = merge_writer.commit_task_actions(&merge_run).await.unwrap();
+    assert_eq!(merge_completed.len(), predictions.len());
+    existing_remote.assert_async().await;
+    skipped_merge_put.assert_async().await;
+    assert_eq!(merge_writer.stats().remote_failures, 0);
+    assert_eq!(
+        task_manifest_actions(&cache, &task)
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        expected_actions
+    );
+}
+
+#[tokio::test]
+async fn a_prediction_the_manifest_retires_stays_findable_in_the_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task_a = "a".repeat(64);
+    let task_b = "b".repeat(64);
+
+    let p_action_bytes = b"retired action p";
+    let p = ActionPrediction {
+        invocation: CacheDigest::blake3(b"retired invocation p"),
+        action: CacheDigest::blake3(p_action_bytes),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    let q = ActionPrediction {
+        invocation: CacheDigest::blake3(b"retired invocation q"),
+        action: CacheDigest::blake3(b"retired action q without result"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+
+    let filler_payload = format!("\"{}\"", "x".repeat(200_000));
+    let mut initial_predictions = vec![p.clone(), q.clone()];
+    for index in 0..77usize {
+        let invocation = CacheDigest::blake3(format!("filler-{index}").as_bytes());
+        initial_predictions.push(ActionPrediction {
+            action: CacheDigest::blake3(invocation.hash.as_bytes()),
+            invocation,
+            adapter: "rustc".into(),
+            payload: filler_payload.clone(),
+        });
+    }
+
+    // Persist a near-full manifest directly so neither P nor Q has ever been
+    // indexed, and store a local action result only for P.
+    let legacy = CacheAgent::new(&cache, "test-version");
+    let initial_manifest = TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task_a.clone(),
+        predictions: initial_predictions,
+    };
+    assert!(
+        canonical_json(&initial_manifest).unwrap().len() <= MAX_TASK_MANIFEST_BYTES,
+        "initial manifest must fit within the byte budget"
+    );
+    legacy.persist_task_manifest(&initial_manifest).unwrap();
+    legacy.cas.store_bytes(&p.action, p_action_bytes).unwrap();
+    legacy
+        .actions
+        .store(&RemoteActionResult {
+            version: 1,
+            action: p.action.clone(),
+            metadata: None,
+            output_root: None,
+        })
+        .unwrap();
+
+    let index = LocalPredictionIndex::new(&cache);
+    assert!(!index.path_for(&p.invocation).unwrap().exists());
+    assert!(!index.path_for(&q.invocation).unwrap().exists());
+
+    // Record enough new predictions to push P and Q past the manifest byte
+    // budget and retire them during commit.
+    let writer = CacheAgent::new(&cache, "test-version");
+    let run = writer.begin_task(&task_a).await.unwrap();
+    for index in 0..3usize {
+        let invocation = CacheDigest::blake3(format!("new-{index}").as_bytes());
+        let prediction = ActionPrediction {
+            action: CacheDigest::blake3(invocation.hash.as_bytes()),
+            invocation,
+            adapter: "rustc".into(),
+            payload: filler_payload.clone(),
+        };
+        assert!(matches!(
+            writer
+                .respond(AgentRequest::RecordActionPrediction {
+                    task: run.clone(),
+                    prediction,
+                })
+                .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+    writer.commit_task(&run).await.unwrap();
+
+    let persisted = writer.load_task_manifest(&task_a).unwrap().unwrap();
+    assert!(
+        !persisted
+            .predictions
+            .iter()
+            .any(|prediction| prediction.invocation == p.invocation),
+        "manifest must retire P once new predictions push it past the byte budget"
+    );
+    assert!(
+        !persisted
+            .predictions
+            .iter()
+            .any(|prediction| prediction.invocation == q.invocation),
+        "manifest must retire Q once new predictions push it past the byte budget"
+    );
+
+    let fresh = CacheAgent::new(&cache, "test-version");
+    let other_run = fresh.begin_task(&task_b).await.unwrap();
+    let response = fresh
+        .respond(AgentRequest::FindActionPrediction {
+            task: other_run,
+            invocation: p.invocation.clone(),
+        })
+        .await;
+    assert!(
+        matches!(
+            &response,
+            AgentResponse::ActionPrediction {
+                prediction: Some(found)
+            } if *found == p
+        ),
+        "expected fresh agent to find retired prediction P in local index, got {response:?}"
+    );
+    assert!(
+        !index.path_for(&q.invocation).unwrap().exists(),
+        "retired prediction Q without a local action result must not be indexed"
+    );
 }
