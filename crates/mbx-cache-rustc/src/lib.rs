@@ -30,11 +30,14 @@
 
 use mbx_cache_core::{
     CacheDigest, FileDigestCache, PathAliases, PathMapping as SharedPathMapping,
-    PathNormalizationError, canonical_json, normalize_mapped_path as normalize_shared_path,
+    PathNormalizationError, RootMatch, canonical_json,
+    normalize_mapped_path as normalize_shared_path,
     normalize_resolved_mapped_path_with as normalize_resolved_shared_path_with,
     resolve_path_mappings,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -1056,6 +1059,8 @@ pub struct PathMapping {
     pub root: PathBuf,
     /// Placeholder name without the surrounding `${...}` syntax.
     pub placeholder: String,
+    /// How a path is matched against `root`.
+    pub matching: RootMatch,
 }
 
 impl PathMapping {
@@ -1064,6 +1069,16 @@ impl PathMapping {
         Self {
             root: root.into(),
             placeholder: placeholder.into(),
+            matching: RootMatch::Resolved,
+        }
+    }
+
+    /// [`PathMapping::new`], also matching paths as they are spelled
+    /// ([`RootMatch::Spelled`]).
+    pub fn spelled(root: impl Into<PathBuf>, placeholder: impl Into<String>) -> Self {
+        Self {
+            matching: RootMatch::Spelled,
+            ..Self::new(root, placeholder)
         }
     }
 
@@ -1079,7 +1094,11 @@ impl PathMapping {
 fn shared_path_mappings(mappings: &[PathMapping]) -> Vec<SharedPathMapping> {
     mappings
         .iter()
-        .map(|mapping| SharedPathMapping::new(&mapping.root, &mapping.placeholder))
+        .map(|mapping| SharedPathMapping {
+            root: mapping.root.clone(),
+            placeholder: mapping.placeholder.clone(),
+            matching: mapping.matching,
+        })
         .collect()
 }
 
@@ -1118,6 +1137,15 @@ pub struct CompilerIdentity {
     pub host: String,
     /// Identity of a compiler driver layered over rustc, when one is in use.
     pub driver: Option<String>,
+    /// Content identity of the toolchain parts the compilation uses, for a
+    /// compiler whose default sysroot no other mapping covers: the compiler,
+    /// its `rustc_driver` and what the sysroot holds for its target, its
+    /// standard library first. Two installations whose parts match key alike
+    /// wherever they sit, and parts that differ key apart even where no path
+    /// beneath the sysroot is named. `None` for a sysroot an existing
+    /// mapping covers (rustup's), whose keys stay as they were, and for a
+    /// compiler that reports no default sysroot.
+    pub toolchain_parts: Option<CacheDigest>,
 }
 
 /// One file input paired with the digest used in the action key.
@@ -1351,22 +1379,29 @@ impl RustcInputPrediction {
         let mut native_bytes = 0_u64;
         let mut counted = BTreeSet::new();
         let mut native_walk = dep_info::NativeWalk::default();
+        // Name sources before walking directories, regardless of prediction order,
+        // so aliases are physicalized in both the inputs and their classification.
+        for path in &self.inputs {
+            if self.version < 3 || !path.starts_with(NATIVE_DIRECTORY_PREDICTION_PREFIX) {
+                let path = denormalize_path(path, path_mappings, store_root)?;
+                named.insert(path.clone());
+                paths.insert(path);
+            }
+        }
         for path in &self.inputs {
             if self.version >= 3
                 && let Some(path) = path.strip_prefix(NATIVE_DIRECTORY_PREDICTION_PREFIX)
             {
                 let directory = denormalize_path(path, path_mappings, store_root)?;
-                native_walk.extend(dep_info::collect_native_directory(
+                let (physical, walk) = dep_info::collect_native_directory(
                     &directory,
                     &admitted_roots,
                     &mut paths,
                     &mut native_bytes,
                     &mut counted,
-                )?);
-            } else {
-                let path = denormalize_path(path, path_mappings, store_root)?;
-                named.insert(path.clone());
-                paths.insert(path);
+                )?;
+                native_walk.extend(walk);
+                dep_info::physicalize_native_paths(&mut named, &directory, &physical);
             }
         }
         let native_only = paths.difference(&named).cloned().collect();
@@ -1432,6 +1467,9 @@ struct CompilerDescriptor {
     host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     driver: Option<String>,
+    /// Omitted when absent, so a key under a covered sysroot keeps its bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    toolchain_parts: Option<CacheDigest>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -2765,6 +2803,8 @@ struct ActionBuilder<'a> {
     /// share a few parents, and resolving each once is what keeps a crate
     /// with hundreds of them from paying a `realpath` walk per input.
     aliases: PathAliases,
+    /// Lexical and physical search roots for matching discovered input names.
+    native_directories: OnceCell<Vec<(PathBuf, PathBuf)>>,
     linker: Option<LinkerIdentity>,
     incremental_state: Option<String>,
 }
@@ -2780,6 +2820,7 @@ impl<'a> ActionBuilder<'a> {
             store_root: NIX_STORE_ROOT,
             mappings,
             aliases: PathAliases::default(),
+            native_directories: OnceCell::new(),
             context,
         }
     }
@@ -2883,6 +2924,7 @@ impl<'a> ActionBuilder<'a> {
                 rustc_version: self.context.compiler.rustc_version.clone(),
                 host: self.context.compiler.host.clone(),
                 driver: self.context.compiler.driver.clone(),
+                toolchain_parts: self.context.compiler.toolchain_parts.clone(),
             },
             arguments,
             required_inputs,
@@ -2992,29 +3034,69 @@ impl<'a> ActionBuilder<'a> {
             .collect()
     }
 
+    fn resolved_native_directories(&self) -> &[(PathBuf, PathBuf)] {
+        self.native_directories.get_or_init(|| {
+            let lexical = self
+                .invocation
+                .native_search_paths()
+                .map(|directory| {
+                    SharedPathMapping::new(
+                        normalize_components(&self.context.working_dir.join(directory)),
+                        "",
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Comparison prefixes only, never additional key mappings. Resolve
+            // once per action, not once per input or through a terminal file link.
+            let physical = resolve_path_mappings(&lexical);
+            lexical
+                .into_iter()
+                .zip(physical)
+                .map(|(lexical, physical)| (lexical.root, physical.root))
+                .collect()
+        })
+    }
+
     fn normalize_input_path(&self, path: &Path) -> Result<String, BypassReason> {
         let absolute = normalize_components(&self.context.working_dir.join(path));
-        for directory in self.invocation.native_search_paths() {
-            let directory = normalize_components(&self.context.working_dir.join(directory));
-            if let Ok(relative) = absolute.strip_prefix(&directory) {
-                // Preserve the searched filename. Resolving a symlink here
-                // would collapse libssl.dylib into its versioned referent, so
-                // retargeting that link between two existing files could leave
-                // the input map unchanged. Discovery rejects directory links
-                // inside the tree and hashes regular-file links by content.
-                let suffix = relative
-                    .components()
-                    .map(|component| {
-                        component
-                            .as_os_str()
-                            .to_str()
-                            .ok_or_else(|| BypassReason::NonUtf8Path(path.to_path_buf()))
+        let native = self
+            .invocation
+            .native_search_paths()
+            .find_map(|directory| {
+                let directory = normalize_components(&self.context.working_dir.join(directory));
+                absolute
+                    .strip_prefix(&directory)
+                    .ok()
+                    .map(|relative| (Cow::Owned(directory), relative))
+            })
+            .or_else(|| {
+                self.resolved_native_directories()
+                    .iter()
+                    .find_map(|(directory, physical)| {
+                        absolute
+                            .strip_prefix(physical)
+                            .ok()
+                            .map(|relative| (Cow::Borrowed(directory.as_path()), relative))
                     })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join("/");
-                if !suffix.is_empty() {
-                    return Ok(format!("{}/{}", self.normalize_path(&directory)?, suffix));
-                }
+            });
+        if let Some((directory, relative)) = native {
+            // Preserve the searched filename. Resolving a symlink here
+            // would collapse libssl.dylib into its versioned referent, so
+            // retargeting that link between two existing files could leave
+            // the input map unchanged. Discovery rejects directory links
+            // inside the tree and hashes regular-file links by content.
+            let suffix = relative
+                .components()
+                .map(|component| {
+                    component
+                        .as_os_str()
+                        .to_str()
+                        .ok_or_else(|| BypassReason::NonUtf8Path(path.to_path_buf()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join("/");
+            if !suffix.is_empty() {
+                return Ok(format!("{}/{}", self.normalize_path(&directory)?, suffix));
             }
         }
         self.normalize_file_path(path)
