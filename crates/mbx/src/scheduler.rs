@@ -3999,7 +3999,8 @@ impl Pool {
     fn mark_served(&self) {
         // A lost touch costs only time: queued requests then wait for the
         // registrar to serve themselves.
-        if let Err(error) = std::fs::write(self.scope_dir().join(SERVED_STAMP), self.pressure_domain)
+        if let Err(error) =
+            std::fs::write(self.scope_dir().join(SERVED_STAMP), self.pressure_domain)
         {
             debug!("the admission pass stamp was not touched: {error}");
         }

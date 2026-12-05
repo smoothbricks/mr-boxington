@@ -3962,9 +3962,8 @@ fn sort_for_eviction_by(
     recent: impl Fn(&Entry) -> bool,
     last_use: impl Fn(&Entry) -> SystemTime,
 ) {
-    objects.sort_by_cached_key(|entry| {
-        (recent(entry), rooted.contains(&entry.path), last_use(entry))
-    });
+    objects
+        .sort_by_cached_key(|entry| (recent(entry), rooted.contains(&entry.path), last_use(entry)));
 }
 
 #[cfg(test)]
