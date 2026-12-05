@@ -82,9 +82,12 @@ fn nested_test_builds_match_plain_cargo_target_directories() {
             project(
                 &root_path,
                 r#"
-fn main() {}
+fn main() {
+    let _ = scope_fixture::helper();
+}
 #[test]
 fn nested_build() {
+    assert_eq!(scope_fixture::helper(), 1);
     use std::{path::PathBuf, process::Command};
     let guest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("guest");
     let target = std::env::var_os("CARGO_TARGET_DIR");
@@ -104,6 +107,14 @@ fn nested_build() {
 }
 "#,
             );
+            // A library crate gives pass 2 a non-linking rlib compile to hit
+            // even on hosts whose system linker is a Nix cc-wrapper that mbx
+            // deliberately refuses to cache.
+            std::fs::write(
+                root_path.join("src/lib.rs"),
+                "pub fn helper() -> usize { 1 }\n",
+            )
+            .unwrap();
             let guest = root_path.join("guest");
             std::fs::create_dir_all(guest.join("src")).unwrap();
             std::fs::write(
@@ -119,6 +130,7 @@ fn nested_build() {
                     value.into()
                 }
             });
+            let mut cold_report: Option<serde_json::Value> = None;
             for pass in 0..3 {
                 if pass == 2 {
                     let target = root_path.join(if setting == Some("flag") {
@@ -155,12 +167,92 @@ fn nested_build() {
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
+                if managed && pass == 0 {
+                    cold_report = Some(
+                        serde_json::from_slice(
+                            &std::fs::read(root_path.join("stats.json")).unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                }
                 if managed && pass == 2 {
+                    let cold = cold_report.as_ref().expect("pass 0 recorded stats");
                     let report: serde_json::Value = serde_json::from_slice(
                         &std::fs::read(root_path.join("stats.json")).unwrap(),
                     )
                     .unwrap();
-                    assert!(report["hits"].as_u64().unwrap() > 0, "{report}");
+                    fn bypass_counts(
+                        stats: &serde_json::Value,
+                    ) -> std::collections::BTreeMap<&str, u64> {
+                        stats["bypasses"]
+                            .as_object()
+                            .expect("bypasses object")
+                            .iter()
+                            .map(|(reason, count)| (reason.as_str(), count.as_u64().unwrap()))
+                            .collect()
+                    }
+                    let cold_bypasses = bypass_counts(cold);
+                    let pass2_bypasses = bypass_counts(&report);
+                    for (reason, &count) in &pass2_bypasses {
+                        assert!(
+                            matches!(
+                                *reason,
+                                "unportable-native-link"
+                                    | "compiler-query"
+                                    | "standard-input"
+                                    | "rustdoc"
+                            ),
+                            "unexpected bypass {reason}={count} on pass 2: {report}"
+                        );
+                    }
+                    let hits = report["hits"].as_u64().unwrap();
+                    let misses = report["misses"].as_u64().unwrap();
+                    let unconsulted = report["unconsulted"].as_u64().unwrap();
+                    let unportable_links = pass2_bypasses
+                        .get("unportable-native-link")
+                        .copied()
+                        .unwrap_or(0);
+                    let cold_cacheable =
+                        cold["misses"].as_u64().unwrap() + cold["unconsulted"].as_u64().unwrap();
+                    let cold_unportable_links = cold_bypasses
+                        .get("unportable-native-link")
+                        .copied()
+                        .unwrap_or(0);
+
+                    // `cargo test` compiles 3 units for scope_fixture (lib rlib +
+                    // lib test binary + bin test binary), and nested_build builds
+                    // 1 unit for nested_guest (lib rlib) on pass 0. On pass 2,
+                    // wiping `target/debug` always rebuilds scope_fixture's 3
+                    // units, and also rebuilds nested_guest's rlib when both
+                    // share the same absolute CARGO_TARGET_DIR.
+                    const LINK_UNITS: u64 = 2;
+                    const COLD_UNITS: u64 = 4;
+                    let expected_rlibs: u64 = if setting == Some("absolute") { 2 } else { 1 };
+                    let expected_total = expected_rlibs + LINK_UNITS;
+
+                    assert_eq!(
+                        cold_cacheable + cold_unportable_links,
+                        COLD_UNITS,
+                        "pass 0 must account for all 4 cold units: {cold}"
+                    );
+                    assert_eq!(misses, 0, "pass 2 must have zero misses: {report}");
+                    assert_eq!(
+                        unconsulted, 0,
+                        "pass 2 must consult every cacheable unit: {report}"
+                    );
+                    assert!(
+                        unportable_links == 0 || unportable_links == LINK_UNITS,
+                        "only the {LINK_UNITS} test-binary links may bypass as unportable-native-link: {report}"
+                    );
+                    assert_eq!(
+                        unportable_links, cold_unportable_links,
+                        "pass 2 link bypasses must match pass 0: pass0={cold}, pass2={report}"
+                    );
+                    assert_eq!(
+                        hits,
+                        expected_total - unportable_links,
+                        "pass 2 must hit every cacheable unit (and links on a cacheable linker): setting={setting:?}, pass0={cold}, pass2={report}"
+                    );
                 }
             }
         }
@@ -494,28 +586,41 @@ fn main() {
 }
 
 #[cfg(unix)]
-#[test]
-fn application_daemon_outlives_session_and_captures_an_independent_build() {
+fn run_application_daemon_outlives_session(daemon_delay: std::time::Duration) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
     let root = tempfile::tempdir().unwrap();
     let other = root.path().join("other");
     project(&other, "fn main() {}\n");
+    if !daemon_delay.is_zero() {
+        std::fs::write(
+            other.join("build.rs"),
+            format!(
+                "fn main() {{ std::thread::sleep(std::time::Duration::from_millis({})); }}\n",
+                daemon_delay.as_millis()
+            ),
+        )
+        .unwrap();
+    }
     project(
         root.path(),
         r#"
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) != Some("daemon") {
-        assert!(std::os::unix::net::UnixStream::connect(env!("OUTER_SOCKET")).is_err(), "session still alive at application launch");
+        assert!(UnixStream::connect(env!("OUTER_SOCKET")).is_err(), "session still alive at application launch");
         Command::new(std::env::current_exe().unwrap()).arg("daemon").args(&args[1..])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         return;
     }
-    for _ in 0..200 {
-        if std::path::Path::new(&args[4]).exists() { break; }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(std::path::Path::new(&args[4]).exists());
+    let mut stream = UnixStream::connect(&args[4]).unwrap();
+    let mut go = [0u8; 1];
+    stream.read_exact(&mut go).unwrap();
+    assert_eq!(&go, b"g");
     assert!(std::env::var_os("MBX_SOCKET").is_none());
     assert!(std::env::var_os("RUSTC_WRAPPER").is_none());
     for key in ["MBX_CARGO_SHIM_DEPTH", "MBX_CARGO_SHIM_CHAIN", "MBX_CARGO_SHIM_NOTE", "MBX_CARGO_SHIM_PROBES"] {
@@ -523,21 +628,39 @@ fn main() {
     }
     let output = Command::new(&args[2]).args(["check", "--offline"])
         .current_dir(&args[3]).env("MBX_LOG", "debug").output().unwrap();
-    assert!(output.status.success(), "{:?}", output);
-    assert!(!output.stderr.is_empty());
-    std::fs::write(&args[5], "independent build captured").unwrap();
+    if !output.status.success() {
+        let _ = write!(
+            stream,
+            "daemon check failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    if output.stderr.is_empty() {
+        let _ = write!(stream, "daemon check produced empty stderr");
+        return;
+    }
+    stream.write_all(b"independent build captured").unwrap();
 }
 "#,
     );
     std::fs::write(root.path().join("build.rs"),
         "fn main() { println!(\"cargo:rustc-env=OUTER_SOCKET={}\", std::env::var(\"MBX_SOCKET\").unwrap()); }\n").unwrap();
-    let gate = root.path().join("launcher-exited");
-    let result = root.path().join("daemon-result");
+    let sock_parent = std::env::var_os("MBX_SESSION_ROOT")
+        .filter(|root| !root.is_empty())
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").filter(|root| !root.is_empty()))
+        .unwrap_or_else(|| "/tmp".into());
+    let sock_dir = tempfile::Builder::new()
+        .prefix("mbx-d-")
+        .tempdir_in(sock_parent)
+        .unwrap();
+    let sock_path = sock_dir.path().join("s.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
     let output = mbx(root.path())
         .args(["run", "--offline", "--", env!("CARGO_BIN_EXE_mbx")])
         .arg(&other)
-        .arg(&gate)
-        .arg(&result)
+        .arg(&sock_path)
         .output()
         .unwrap();
     assert!(
@@ -545,15 +668,12 @@ fn main() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::write(&gate, "go").unwrap();
+    // Block on the daemon's socket connection, release it once `mbx run` has
+    // exited, then wait on socket EOF for the daemon's independent build.
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.write_all(b"g").unwrap();
     let mut contents = String::new();
-    for _ in 0..200 {
-        contents = std::fs::read_to_string(&result).unwrap_or_default();
-        if contents == "independent build captured" {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    stream.read_to_string(&mut contents).unwrap();
     assert_eq!(contents, "independent build captured");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Checking scope-fixture"));
 }
@@ -647,6 +767,18 @@ fn main() {
         "daemon stderr: {}",
         std::fs::read_to_string(result.with_extension("stderr")).unwrap_or_default()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn application_daemon_outlives_session_and_captures_an_independent_build() {
+    run_application_daemon_outlives_session(std::time::Duration::ZERO);
+}
+
+#[cfg(unix)]
+#[test]
+fn application_daemon_outlives_session_when_captured_build_exceeds_ten_seconds() {
+    run_application_daemon_outlives_session(std::time::Duration::from_secs(11));
 }
 
 #[test]
