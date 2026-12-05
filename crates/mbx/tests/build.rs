@@ -2759,6 +2759,66 @@ fn a_workspace_crate_is_incremental_on_its_first_edit_and_mbx_clean_resets_it() 
     );
 }
 
+/// A checkout whose tree moves by Git -- main after a land, a train after a
+/// rebase, a gate -- edits nothing, so the crates the new commit changed compile
+/// and publish like any miss, and the next checkout at that commit restores
+/// them. Work in the checkout stays private: an edit under the HEAD its last
+/// build saw, and the edit-then-commit loop, which commits what was built and
+/// edits on top of the new HEAD.
+#[test]
+fn a_change_a_moved_head_brought_publishes_and_uncommitted_edits_stay_private() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    std::fs::write(project.path().join(".gitignore"), "target\n").unwrap();
+    let git = |arguments: &[&str]| fixture_git(project.path(), arguments);
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "initial"]);
+    let build = |name: &str| {
+        build(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+        )
+    };
+
+    let cold = build("cold");
+    assert_eq!(compiled_incrementally(&cold), 0, "{cold}");
+
+    // A landed change: HEAD moves and nothing is uncommitted.
+    edit_project(project.path(), 1);
+    git(&["commit", "-q", "-am", "landed"]);
+    let landed = build("landed");
+    assert_eq!(
+        compiled_incrementally(&landed),
+        0,
+        "a change HEAD brought is no edit: {landed}"
+    );
+    assert!(
+        landed["stored_bytes"].as_u64().unwrap_or(0) > 0,
+        "the landed change should be published for the next checkout: {landed}"
+    );
+
+    // An edit under that HEAD is this checkout's own work.
+    edit_project(project.path(), 2);
+    let edited = build("edited");
+    assert!(compiled_incrementally(&edited) > 0, "{edited}");
+    assert_eq!(edited["stored_bytes"].as_u64(), Some(0), "{edited}");
+
+    // Commit what was built and edit on top: HEAD moved, but the change is
+    // uncommitted work, so the crate keeps its private state.
+    git(&["commit", "-q", "-am", "edited"]);
+    edit_project(project.path(), 3);
+    let next = build("next");
+    assert!(
+        compiled_incrementally(&next) > 0,
+        "the edit after a commit should stay incremental: {next}"
+    );
+    assert_eq!(next["stored_bytes"].as_u64(), Some(0), "{next}");
+}
+
 /// The finished rustc sessions of one checkout's learned units:
 /// `<state>/blake3/<unit>/<crate>/s-...`, without those still being written.
 fn finished_learned_sessions(state: &Path) -> Vec<PathBuf> {
@@ -3488,6 +3548,63 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
         learned_sessions(off.path()),
         0,
         "learned_incremental = false should leave the bypassed library alone"
+    );
+}
+
+/// A library mbx bypasses for a native crate type can still emit an rlib that
+/// its dependents link, and their keys digest that rlib's bytes. Settled sources
+/// must compile it to the same bytes in every target directory, so the
+/// dependent one build published restores in the next. Private incremental
+/// state names the rlib's object members per session, so its bytes, and every
+/// dependent key above it, differed in each build and never hit.
+/// builds the one shared minigraf checkout (`["cdylib", "rlib"]`) into a
+/// target directory per checkout, and missed dependents in every one.
+#[test]
+fn a_settled_bypassed_library_keeps_its_dependents_shared_across_target_directories() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let targets = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    let manifest = project.path().join("base/Cargo.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n");
+    std::fs::write(&manifest, text).unwrap();
+    generate_lockfile(project.path());
+    std::fs::write(project.path().join(".gitignore"), "target\n").unwrap();
+    fixture_git(project.path(), &["init", "-q", "-b", "main"]);
+    fixture_git(project.path(), &["add", "-A"]);
+    fixture_git(project.path(), &["commit", "-q", "-m", "initial"]);
+    let build_into = |name: &str| {
+        let target = targets.path().join(name);
+        let target_text = target.to_str().unwrap();
+        let (stats, _) = cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &["build", "--offline", "--target-dir", target_text],
+            &[],
+        );
+        // A cdylib beside the rlib makes Cargo name both without a metadata
+        // suffix; the uplifted copy in the profile directory is the same file.
+        let rlibs = find_files(&target, |path| {
+            file_name_is(path, |name| name == "libbase.rlib")
+        });
+        assert!(!rlibs.is_empty(), "the build should write libbase.rlib");
+        (stats, std::fs::read(&rlibs[0]).unwrap())
+    };
+
+    let (first, first_rlib) = build_into("first");
+    assert_eq!(count(&first, "hits"), 0, "{first}");
+    let (second, second_rlib) = build_into("second");
+    assert!(
+        first_rlib == second_rlib,
+        "settled sources should compile the bypassed library to the same rlib"
+    );
+    assert_eq!(
+        (count(&second, "hits"), count(&second, "misses")),
+        (1, 0),
+        "the dependent the first build published should restore: {second}"
     );
 }
 
@@ -6433,6 +6550,68 @@ fn mapping_the_workspace_root_keeps_the_dependents_of_an_out_dir_reader_sharing(
         Some("hit"),
         "the crate that read OUT_DIR recompiled: {outcomes:?}"
     );
+}
+
+/// `-Zbinary-dep-depinfo` makes rustc list every artifact it loaded in its
+/// dep-info -- dependency rlibs and the sysroot's rmetas -- beside the sources
+/// it read. Those are inputs the key already digests, so the compilation
+/// stores and a second checkout restores both crates.
+#[test]
+fn binary_dep_info_compilations_store_and_restore_across_checkouts() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let settings = [
+        ("RUSTC_BOOTSTRAP", "1"),
+        ("RUSTFLAGS", "-Zbinary-dep-depinfo"),
+        ("MBX_LEARNED_INCREMENTAL", "0"),
+    ];
+    for name in ["first", "second"] {
+        let checkout = tempfile::tempdir().unwrap();
+        write_dependent_project(checkout.path());
+        let (stats, stderr) = build_with(
+            checkout.path(),
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        let unexpected_bypasses: Vec<_> = stats["bypasses"]
+            .as_object()
+            .expect("bypasses should be an object")
+            .iter()
+            .filter(|(kind, _)| {
+                !matches!(
+                    kind.as_str(),
+                    "compiler-query" | "standard-input" | "cc-compiler-query" | "cc-standard-input"
+                )
+            })
+            .collect();
+        assert!(
+            unexpected_bypasses.is_empty(),
+            "{name}: unexpected bypasses {unexpected_bypasses:?} in {stats}"
+        );
+        assert_eq!(
+            count(&stats, "incremental_compilations"),
+            0,
+            "{name}: incremental compilations were not stored: {stats}"
+        );
+        if name == "first" {
+            assert!(
+                count(&stats, "stored_bytes") > 0,
+                "{name}: expected compiled artifacts to be stored: {stats}"
+            );
+        }
+        // `result was not stored:` is emitted as a shim warning rather than a
+        // separate report counter, and cannot appear in `mbx[progress]:`.
+        assert!(!stderr.contains("not stored"), "{name}: {stderr}");
+    }
+    let outcomes = second_build_outcomes(store.path());
+    for crate_name in ["base", "above"] {
+        assert_eq!(
+            outcomes.get(crate_name).map(String::as_str),
+            Some("hit"),
+            "{crate_name}: {outcomes:?}"
+        );
+    }
 }
 
 /// What the second checkout's build recorded for each crate it compiled.
@@ -9601,6 +9780,47 @@ fn cc_publication_failures_are_visible_without_counting_a_second_outcome() {
             "{stats}"
         );
     }
+}
+
+/// A Rust compilation that succeeds but cannot be stored records why, as a C
+/// compilation does: in the bypass log, against its crate, without counting a
+/// second outcome for the one compilation.
+///
+/// The crate reads a file outside every mapped root, so its key cannot be
+/// built until dep-info names that file after the compiler has run.
+#[test]
+fn rustc_store_failures_are_recorded_without_counting_a_second_outcome() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_named_project(project.path(), "unstored");
+    let data = outside.path().join("unmapped-data.txt");
+    std::fs::write(&data, "outside every mapped root\n").unwrap();
+    std::fs::write(
+        project.path().join("src/lib.rs"),
+        format!("pub const DATA: &str = include_str!({:?});\n", data),
+    )
+    .unwrap();
+    let log = reports.path().join("bypass.log");
+    let (stats, stderr) = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("stats.json"),
+        &[("MBX_BYPASS_LOG", log.to_str().unwrap())],
+    );
+    let log = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("unmapped-absolute-path\t")
+                && line.contains("unmapped-data.txt")
+                && line.ends_with("\tunit=unstored")),
+        "the store failure was not recorded:\nbypass log:\n{log}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stats["bypasses"].get("unmapped-absolute-path").is_none(),
+        "the compilation already counted its outcome: {stats}"
+    );
 }
 
 #[cfg(unix)]

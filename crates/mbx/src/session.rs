@@ -134,6 +134,10 @@ pub const CACHE_LINKS_ENV: &str = "MBX_CACHE_LINKS";
 /// Group completed builds for one later cache export, used by CI actions.
 pub const CACHE_EXPORT_GROUP_ENV: &str = "MBX_CACHE_EXPORT_GROUP";
 pub(crate) const WORKSPACE_ROOT_ENV: &str = "MBX_WORKSPACE_ROOT";
+/// The commit HEAD named when the session began, or empty outside Git. The
+/// shim compares it with the one a unit last compiled under to tell an edit
+/// from history a moved HEAD brought.
+pub(crate) const WORKSPACE_HEAD_ENV: &str = "MBX_WORKSPACE_HEAD";
 pub(crate) const TARGET_DIR_ENV: &str = "MBX_TARGET_DIR";
 pub(crate) const BUILD_SCRIPT_REAL_SUFFIX: &str = ".mbx-real";
 pub(crate) const PREVIOUS_RUSTC_WRAPPER_ENV: &str = "MBX_PREVIOUS_RUSTC_WRAPPER";
@@ -502,6 +506,10 @@ impl CacheSession {
             workspace_root.to_string_lossy().into_owned(),
         );
         environment.insert(
+            WORKSPACE_HEAD_ENV.into(),
+            git_head(workspace_root).unwrap_or_default(),
+        );
+        environment.insert(
             TARGET_DIR_ENV.into(),
             target_dir.to_string_lossy().into_owned(),
         );
@@ -805,6 +813,10 @@ impl CacheSession {
         environment.insert(
             crate::pch_identity::ROOT_ENV.into(),
             self.pch_identity_root.to_string_lossy().into_owned(),
+        );
+        environment.insert(
+            WORKSPACE_HEAD_ENV.into(),
+            git_head(project_root).unwrap_or_default(),
         );
         environment.insert(SOCKET_ENV.into(), self.socket.clone());
         // No rustc wrapper is set here, so a Cargo shim under this command
@@ -2279,7 +2291,9 @@ fn run_transparent_rustc(
     } else {
         Command::new(&rustc)
     };
-    command.args(&arguments);
+    // A link mbx does not cache still names its inputs in its debug map: the
+    // same prefix and physical spelling keep the checkout out of it.
+    command.args(crate::rustc::with_oso_prefix(&arguments, cache_links_requested()).as_ref());
     if let Some(ref flag) = incremental_flag {
         command.arg(flag);
     }
@@ -2527,30 +2541,8 @@ pub(crate) fn is_cargo_build_script(crate_name: &str) -> bool {
         && std::env::var_os("CARGO_BIN_NAME").is_none()
 }
 
-/// Whether every `--crate-type` rustc was given is `bin`, as Cargo gives a
-/// build script. A library can share a build script's crate name, but never
-/// its crate type.
-pub(crate) fn compiles_only_a_binary(arguments: &[OsString]) -> bool {
-    let mut types = Vec::new();
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        let value = if argument == "--crate-type" {
-            arguments.next().and_then(|value| value.to_str())
-        } else {
-            argument
-                .to_str()
-                .and_then(|argument| argument.strip_prefix("--crate-type="))
-        };
-        if let Some(value) = value {
-            types.extend(value.split(','));
-        }
-    }
-    !types.is_empty() && types.iter().all(|kind| *kind == "bin")
-}
-
-/// Whether rustc is asked for a native library output that mbx cannot cache:
-/// a `staticlib`, `cdylib`, or `dylib`, possibly beside an `rlib`.
-pub(crate) fn compiles_an_uncacheable_library(arguments: &[OsString]) -> bool {
+/// Every `--crate-type` rustc was given, in order.
+fn crate_types(arguments: &[OsString]) -> Vec<&str> {
     let mut types = Vec::new();
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
@@ -2566,11 +2558,34 @@ pub(crate) fn compiles_an_uncacheable_library(arguments: &[OsString]) -> bool {
         }
     }
     types
+}
+
+/// Whether every `--crate-type` rustc was given is `bin`, as Cargo gives a
+/// build script. A library can share a build script's crate name, but never
+/// its crate type.
+pub(crate) fn compiles_only_a_binary(arguments: &[OsString]) -> bool {
+    let types = crate_types(arguments);
+    !types.is_empty() && types.iter().all(|kind| *kind == "bin")
+}
+
+/// Whether rustc is asked for a native library output that mbx cannot cache:
+/// a `staticlib`, `cdylib`, or `dylib`, possibly beside an `rlib`.
+pub(crate) fn compiles_an_uncacheable_library(arguments: &[OsString]) -> bool {
+    let types = crate_types(arguments);
+    types
         .iter()
         .all(|kind| matches!(*kind, "lib" | "rlib" | "staticlib" | "cdylib" | "dylib"))
         && types
             .iter()
             .any(|kind| matches!(*kind, "staticlib" | "cdylib" | "dylib"))
+}
+
+/// Whether rustc is asked for an rlib, the artifact every crate linking this
+/// one reads: `rlib`, or `lib`, which rustc emits as an rlib.
+pub(crate) fn compiles_an_rlib(arguments: &[OsString]) -> bool {
+    crate_types(arguments)
+        .iter()
+        .any(|kind| matches!(*kind, "lib" | "rlib"))
 }
 
 /// Whether the shim should verify cached results against a real compilation.
@@ -2724,6 +2739,38 @@ pub(crate) fn learned_incremental_requested() -> bool {
     std::env::var_os(LEARNED_INCREMENTAL_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+/// The commit HEAD named when this build began, if the workspace is a Git
+/// checkout with one.
+pub(crate) fn workspace_head() -> Option<String> {
+    std::env::var(WORKSPACE_HEAD_ENV)
+        .ok()
+        .filter(|head| !head.is_empty())
+}
+
+/// The commit HEAD names in the Git checkout holding `root`, if there is one.
+///
+/// Read once per session rather than by each shim: every compilation of one
+/// build compares against the same commit, and a commit made mid-build is the
+/// next build's.
+fn git_head(root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8(output.stdout).ok()?;
+    let head = head.trim();
+    (!head.is_empty() && head.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| head.to_owned())
+}
+
 /// Whether the session opted into private workspace state from the first compilation.
 pub(crate) fn eager_incremental_requested() -> bool {
     std::env::var_os(EAGER_INCREMENTAL_ENV).is_some_and(|value| value == "1")
@@ -2793,6 +2840,21 @@ fn record_bypass(error: &eyre::Report) {
         &format!("rustc cache bypassed: {error:#}"),
     );
     let _ = request_agent(&[AgentRequest::RecordBypass { kind: kind.into() }, diagnostic]);
+}
+
+/// rustc succeeded but its result could not be stored: say why, in the bypass
+/// log under the crate's name, as a C compilation's publication failure is
+/// said. The compilation already recorded its outcome, so nothing is counted
+/// a second time.
+pub(crate) fn report_rustc_store_failure(crate_name: &str, error: &eyre::Report) {
+    let reason = error.downcast_ref::<mbx_cache_rustc::BypassReason>();
+    append_bypass_log(
+        Some(crate_name),
+        reason.map_or("other", mbx_cache_rustc::BypassReason::kind),
+        error,
+        reason.and_then(mbx_cache_rustc::BypassReason::remediation),
+    );
+    report_unstored("result", error);
 }
 
 /// Tell the session that a C or C++ compilation was not cacheable.

@@ -3691,6 +3691,63 @@ fn an_explicit_linker_is_inert_for_a_library() {
     }
 }
 
+/// cargo-zigbuild cross-compiles by selecting its `zig cc` wrapper with
+/// `-Clinker`, from a cache under `$HOME`, and a sandboxed checkout's `$HOME`
+/// is its own. Keyed as text, that path gave the same Clippy check a key of
+/// its own in every checkout and on the host, so none of them looked up what
+/// another had stored. A library compilation never runs the linker it names.
+#[test]
+fn a_library_key_leaves_out_the_linker_it_never_runs() {
+    let library = |linker: Option<&str>| {
+        let mut arguments = vec![
+            "--crate-name=widget",
+            "--crate-type=lib",
+            "--emit=dep-info,metadata",
+            "--target=x86_64-unknown-linux-gnu",
+            "--out-dir=target/x86_64-unknown-linux-gnu/debug/deps",
+        ];
+        arguments.extend(linker);
+        arguments.push("src/lib.rs");
+        RustcInvocation::parse(&args(&arguments)).unwrap()
+    };
+    let inputs = [("src/lib.rs", "source")];
+    let wrapper =
+        "Library/Caches/cargo-zigbuild/0.23.4/wrappers/4fc0/zigcc-x86_64-unknown-linux-gnu-8781.sh";
+    let host = library(Some(&format!("-Clinker=/home/user/{wrapper}")));
+    let sandboxed = library(Some(&format!(
+        "-Clinker=/work/project/.local/home/{wrapper}"
+    )));
+    for invocation in [&sandboxed, &library(None)] {
+        assert_eq!(
+            invocation.invocation_digest(&context(&inputs)),
+            host.invocation_digest(&context(&inputs))
+        );
+        assert_eq!(
+            invocation.action(context(&inputs)).unwrap().digest,
+            host.action(context(&inputs)).unwrap().digest
+        );
+    }
+
+    // A link runs the linker, so its selection stays in the key.
+    let link = |linker: &str| {
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=widget",
+                "--test",
+                "--emit=dep-info,link",
+                linker,
+                "src/lib.rs",
+            ]),
+            native_links(),
+        )
+        .unwrap()
+        .action_linked_by(context(&inputs), Some(test_linker()))
+        .unwrap()
+        .digest
+    };
+    assert_ne!(link("-Clinker=clang"), link("-Clinker=clang++"));
+}
+
 /// `-Clinker-flavor` only matters to a real link, so an rlib or a metadata-only
 /// check stays cacheable while every linking output still bypasses.
 #[test]
@@ -4195,4 +4252,99 @@ fn deployment_target_variables_cover_targets_that_cannot_be_read() {
         5
     );
     assert_eq!(variables("phone", ParseOptions::default()), 0);
+}
+
+/// Options Bun's build passes to its Rust units (`scripts/build/rust.ts` and
+/// `scripts/build/rust/units.ts`): an address-significance table for lld's
+/// identical-code folding, panic locations left out of the binary, and
+/// dependency artifacts listed in dep-info. Each is described by its text, so
+/// it enters the key, and each spelling keys apart from the compilation
+/// without it.
+#[test]
+fn address_significance_location_detail_and_binary_dep_info_are_keyed() {
+    let source = [("/work/project/src.rs", "source")];
+    let digest_with = |flags: &[&str]| {
+        let mut arguments = args(&["--crate-type=lib", "--emit=metadata"]);
+        arguments.extend(args(flags));
+        arguments.extend(args(&["src.rs"]));
+        RustcInvocation::parse(&arguments)
+            .unwrap_or_else(|error| panic!("{flags:?} should be admitted: {error}"))
+            .action(context(&source))
+            .unwrap()
+            .digest
+    };
+    let plain = digest_with(&[]);
+    for (attached, separate) in [
+        (
+            &["-Cllvm-args=-addrsig"][..],
+            &["-C", "llvm-args=-addrsig"][..],
+        ),
+        (&["-Zlocation-detail=none"], &["-Z", "location-detail=none"]),
+        (
+            &["-Zlocation-detail=file,line"],
+            &["-Z", "location-detail=file,line"],
+        ),
+        (&["-Zbinary-dep-depinfo"], &["-Z", "binary-dep-depinfo"]),
+    ] {
+        let digest = digest_with(attached);
+        assert_ne!(digest, plain, "{attached:?} must enter the key");
+        assert_eq!(
+            digest,
+            digest_with(separate),
+            "{separate:?} spells {attached:?}"
+        );
+    }
+    assert_ne!(
+        digest_with(&["-Zlocation-detail=none"]),
+        digest_with(&["-Zlocation-detail=file,line"])
+    );
+}
+
+/// `llvm-args` hands LLVM arbitrary options, some of which read files or
+/// change what the backend writes, so only listed ones are modeled.
+#[test]
+fn unlisted_llvm_args_and_location_details_still_bypass() {
+    for (flag, kind) in [
+        ("-Cllvm-args=-inline-threshold=0", "unknown-codegen-option"),
+        (
+            "-Cllvm-args=-addrsig -inline-threshold=0",
+            "unknown-codegen-option",
+        ),
+        ("-Cllvm-args=", "unknown-codegen-option"),
+        ("-Zlocation-detail=everything", "unknown-flag"),
+        ("-Zlocation-detail=", "unknown-flag"),
+    ] {
+        let reason = RustcInvocation::parse(&args(&[
+            "--crate-type=lib",
+            "--emit=metadata",
+            flag,
+            "src.rs",
+        ]))
+        .unwrap_err();
+        assert_eq!(reason.kind(), kind, "{flag}: {reason}");
+    }
+}
+
+/// `-Zosx-rpath-install-name` makes a macOS dylib name itself
+/// `@rpath/<file>` instead of its absolute output path, which is what lets a
+/// dylib built in one checkout load in another. Set in `RUSTFLAGS`, it reaches
+/// every compilation of a build, so a bypass on it bypassed all of them. It is
+/// a switch read from its text: it enters the key as written.
+#[test]
+fn the_osx_rpath_install_name_switch_is_keyed() {
+    let source = [("/work/project/src.rs", "source")];
+    let digest_with = |flags: &[&str]| {
+        let mut arguments = args(&["--crate-type=lib", "--emit=metadata"]);
+        arguments.extend(args(flags));
+        arguments.extend(args(&["src.rs"]));
+        RustcInvocation::parse(&arguments)
+            .unwrap_or_else(|error| panic!("{flags:?} should be admitted: {error}"))
+            .action(context(&source))
+            .unwrap()
+            .digest
+    };
+    let plain = digest_with(&[]);
+    let attached = digest_with(&["-Zosx-rpath-install-name"]);
+    assert_ne!(attached, plain, "the switch must enter the key");
+    assert_eq!(attached, digest_with(&["-Z", "osx-rpath-install-name"]));
 }
