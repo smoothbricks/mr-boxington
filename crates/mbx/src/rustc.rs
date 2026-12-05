@@ -50,9 +50,10 @@ const HOT_STREAK_THRESHOLD: u32 = 3;
 const WORKSPACE_HOT_STREAK_THRESHOLD: u32 = 1;
 
 /// Schema version of the per-checkout churn record. Version 2 fingerprints the
-/// environment a unit reads along with its sources; a version 1 record cannot
-/// be compared with it, so it starts the unit's streak afresh.
-const CHURN_STATE_VERSION: u8 = 2;
+/// environment a unit reads along with its sources; version 3 also records the
+/// commit HEAD named when the unit compiled. An older record cannot be compared
+/// with it, so it starts the unit's streak afresh.
+const CHURN_STATE_VERSION: u8 = 3;
 
 /// Schema version of a private-artifact marker.
 const PRIVATE_ARTIFACT_VERSION: u8 = 1;
@@ -70,7 +71,7 @@ struct LearnedPlan {
     /// Where that state came from, for the compilation's event row.
     incremental_state: Option<IncrementalState>,
     /// Where to record what this compilation compiled, and what that was.
-    record: Option<(PathBuf, CacheDigest)>,
+    record: Option<ChurnRecord>,
 }
 
 impl LearnedPlan {
@@ -112,10 +113,10 @@ impl LearnedPlan {
     /// edited in between -- look like a crate that had settled, and drop it
     /// back to compiling from scratch.
     fn record_compiled(&self) {
-        let Some((path, sources)) = &self.record else {
+        let Some(record) = &self.record else {
             return;
         };
-        if let Err(error) = write_churn_state(path, sources, self.streak) {
+        if let Err(error) = write_churn_state(record, self.streak) {
             session::report_shim_warning(&format!(
                 "churn was not recorded for this crate: {error:#}"
             ));
@@ -149,6 +150,63 @@ struct ChurnState {
     /// unit's output directory before recompiling it; see [`save_dep_info`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dep_info: Option<String>,
+    /// The commit HEAD named when it compiled, for a workspace unit of a Git
+    /// checkout; `None` otherwise.
+    head: Option<String>,
+}
+
+/// What [`LearnedPlan::record_compiled`] writes once the compiler succeeds.
+#[derive(Clone, Debug)]
+struct ChurnRecord {
+    path: PathBuf,
+    sources: CacheDigest,
+    head: Option<String>,
+}
+
+/// How a unit's sources stand against what this checkout last compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Churn {
+    /// Nothing recorded here: a first compilation is evidence of nothing.
+    First,
+    /// The sources it compiled last time.
+    Settled,
+    /// Changed by work in this checkout: under the HEAD the last compilation
+    /// saw, or uncommitted on top of a new one. Carries the streak recorded
+    /// before this change.
+    Edited { streak: u32 },
+    /// Changed because HEAD moved, with nothing of the crate uncommitted. A
+    /// rebase, merge, land or checkout brought history that every checkout at
+    /// that commit compiles alike, so it compiles and publishes normally.
+    Moved,
+}
+
+/// Decide [`Churn`] from what this checkout recorded and what it has now.
+///
+/// `head` is the commit HEAD names for this build, `None` outside Git or for a
+/// crate outside the workspace. A record made without one compares equal to
+/// none, so there every change stays an edit. `uncommitted` says whether the
+/// crate's tracked files differ from HEAD, and is asked only once HEAD moved:
+/// the edit-then-commit loop commits what was built and edits on top, and that
+/// edit is still this checkout's own work.
+fn churn(
+    recorded: Option<&ChurnState>,
+    sources: &CacheDigest,
+    head: Option<&str>,
+    uncommitted: impl FnOnce() -> bool,
+) -> Churn {
+    let Some(recorded) = recorded else {
+        return Churn::First;
+    };
+    if recorded.sources == sources.key() {
+        return Churn::Settled;
+    }
+    if recorded.head.as_deref() == head || uncommitted() {
+        Churn::Edited {
+            streak: recorded.streak,
+        }
+    } else {
+        Churn::Moved
+    }
 }
 
 /// An output this checkout last compiled with private incremental state.
@@ -1158,7 +1216,9 @@ pub(crate) fn compile(
             Err(error) if discard_modified_compiler_result(&outputs, &input_snapshots, &error) => {
                 compiler_input_invalid = true;
             }
-            Err(error) => session::report_unstored("result", &error),
+            Err(error) => {
+                session::report_rustc_store_failure(&timing.crate_name, &error);
+            }
         }
     }
     if !compiler_input_invalid && let Some(objects) = objects.take() {
@@ -1914,21 +1974,16 @@ fn install_build_script_shim(
 /// Unchanged sources are therefore never churn, however the compilation got
 /// here. A miss on them means something else lost the result -- a wiped target
 /// directory, a first build in this checkout -- and recompiling normally
-/// republishes it for everyone. The one exception is decided by the caller:
-/// a crate linking an artifact that was itself kept private, see
+/// republishes it for everyone. Neither are sources HEAD brought: see
+/// [`Churn::Moved`]. The one exception is decided by the caller: a crate
+/// linking an artifact that was itself kept private, see
 /// [`links_private_artifact`].
-fn learned_plan(
-    recorded: Option<&ChurnState>,
-    sources: &CacheDigest,
-    enabled: bool,
-    threshold: u32,
-) -> LearnedPlan {
-    let streak = match recorded {
-        Some(recorded) if recorded.sources == sources.key() => 0,
+fn learned_plan(churn: Churn, enabled: bool, threshold: u32) -> LearnedPlan {
+    let streak = match churn {
+        Churn::First | Churn::Settled | Churn::Moved => 0,
         // Capped at the threshold: the streak is a state, not a tally, and
         // letting it climb would only delay noticing that the churn stopped.
-        Some(recorded) => recorded.streak.saturating_add(1).min(threshold),
-        None => 0,
+        Churn::Edited { streak } => streak.saturating_add(1).min(threshold),
     };
     LearnedPlan {
         hot: enabled && streak >= threshold,
@@ -2233,10 +2288,10 @@ pub(crate) enum Bypass {
 /// plan exists, and so does any unit whose native link cannot be described,
 /// such as a test binary linked against an SDK mbx cannot identify. mbx has
 /// already told Cargo not to compile incrementally, so such a crate would
-/// otherwise recompile from scratch on every edit. It
-/// never restores from the store, so settled sources have nothing to lose by
-/// keeping state, and the churn streak that gates cacheable crates has
-/// nothing to decide here.
+/// otherwise recompile from scratch on every edit. It never restores from the
+/// store, so settled sources keep state only when no dependent keys on the
+/// library's rlib ([`bypassed_library_state_spares_dependents`]), and the
+/// churn streak that gates cacheable crates has nothing to decide here.
 ///
 /// Keyed on the whole argument list, which names the unit's output directory
 /// and metadata, so another profile, target, or feature set gets its own
@@ -2306,6 +2361,13 @@ pub(crate) fn bypassed_library_incremental(
     if !in_workspace {
         return None;
     }
+    // An rlib beside the native library is an input of every crate that links
+    // it, keyed by its bytes, and private state names its object members per
+    // session: no dependent key would ever repeat in another checkout. Settled
+    // sources compile alike everywhere; only an uncommitted edit keeps state.
+    if !bypassed_library_state_spares_dependents(arguments, crate_has_uncommitted_changes) {
+        return None;
+    }
     let (directory, state) =
         incremental_directory_with_state(&bypassed_library_identity(arguments), &crate_name);
     let directory = directory?;
@@ -2338,6 +2400,16 @@ fn bypassed_library_identity(arguments: &[OsString]) -> CacheDigest {
     CacheDigest::blake3(&identity)
 }
 
+/// Whether a bypassed library may keep private incremental state without
+/// costing its dependents the shared cache: it emits no rlib that they link and
+/// key on, or its package holds an uncommitted edit, the loop that state serves.
+fn bypassed_library_state_spares_dependents(
+    arguments: &[OsString],
+    has_uncommitted_changes: impl FnOnce() -> bool,
+) -> bool {
+    !session::compiles_an_rlib(arguments) || has_uncommitted_changes()
+}
+
 /// Oversized learned state takes the shared compilation path this time.
 /// Leave it intact for collection instead of rewriting it on every edit.
 fn incremental_state_exceeds_backstop(directory: &Path, budget: Option<u64>) -> bool {
@@ -2361,21 +2433,31 @@ fn plan_learned_reuse(
         let Some(state_path) = churn_state_path(&unit) else {
             return Result::<LearnedPlan>::Ok(LearnedPlan::default());
         };
-        let threshold = if source_is_in_workspace(compilation) {
+        let in_workspace = source_is_in_workspace(compilation);
+        let threshold = if in_workspace {
             WORKSPACE_HOT_STREAK_THRESHOLD
         } else {
             HOT_STREAK_THRESHOLD
         };
+        let head = in_workspace.then(session::workspace_head).flatten();
         let plan = learned_plan(
-            read_churn_state(&state_path).as_ref(),
-            &sources,
+            churn(
+                read_churn_state(&state_path).as_ref(),
+                &sources,
+                head.as_deref(),
+                crate_has_uncommitted_changes,
+            ),
             enabled,
             threshold,
         );
         let hot = plan.hot || (enabled && links_private_artifact(compilation));
         Ok(LearnedPlan {
             hot,
-            record: Some((state_path, sources)),
+            record: Some(ChurnRecord {
+                path: state_path,
+                sources,
+                head,
+            }),
             ..plan
         }
         .resolved(compilation, &unit))
@@ -2647,29 +2729,35 @@ fn reuse_hot_workspace_plan(
         }
         let (discovered, absent) = discover_for_churn(compilation, &dep_info)?;
         let sources = churn_fingerprint(compilation, &discovered, &absent);
-        let changed = recorded.sources != sources.key();
-        let edited = changed && recorded.streak >= WORKSPACE_HOT_STREAK_THRESHOLD;
+        let head = session::workspace_head();
+        let change = churn(
+            Some(&recorded),
+            &sources,
+            head.as_deref(),
+            crate_has_uncommitted_changes,
+        );
+        let edited = matches!(
+            change,
+            Churn::Edited { streak } if streak >= WORKSPACE_HOT_STREAK_THRESHOLD
+        );
         if !edited && !links_private_artifact(compilation) {
             return Ok(LearnedPlan::default());
         }
         // The streak keeps counting this unit's own sources, as the slower
         // path would: a unit riding along on a private artifact with settled
-        // sources records no churn of its own.
-        let streak = if changed {
-            recorded
-                .streak
-                .saturating_add(1)
-                .min(WORKSPACE_HOT_STREAK_THRESHOLD)
-        } else {
-            0
-        };
+        // or moved sources records no churn of its own.
+        let streak = learned_plan(change, true, WORKSPACE_HOT_STREAK_THRESHOLD).streak;
         Ok(LearnedPlan {
             hot: true,
             backstop_rejected: false,
             streak,
             directory: None,
             incremental_state: None,
-            record: Some((state_path, sources)),
+            record: Some(ChurnRecord {
+                path: state_path,
+                sources,
+                head,
+            }),
         }
         .resolved(compilation, &unit))
     })();
@@ -2761,13 +2849,19 @@ fn record_learned_baseline(compilation: &Compilation<'_>, discovered: &Discovere
         let Some(path) = churn_state_path(&unit) else {
             return Result::<()>::Ok(());
         };
-        let sources = churn_fingerprint(compilation, discovered, &[]);
-        if read_churn_state(&path)
-            .is_some_and(|recorded| recorded.sources == sources.key() && recorded.streak == 0)
-        {
+        let record = ChurnRecord {
+            path,
+            sources: churn_fingerprint(compilation, discovered, &[]),
+            head: session::workspace_head(),
+        };
+        if read_churn_state(&record.path).is_some_and(|recorded| {
+            recorded.sources == record.sources.key()
+                && recorded.streak == 0
+                && recorded.head == record.head
+        }) {
             return Ok(());
         }
-        write_churn_state(&path, &sources, 0)
+        write_churn_state(&record, 0)
     })();
     if let Err(error) = recorded {
         session::report_shim_warning(&format!("initial churn state was not recorded: {error:#}"));
@@ -2953,18 +3047,19 @@ fn read_churn_state(path: &Path) -> Option<ChurnState> {
         .filter(|state| state.version == CHURN_STATE_VERSION)
 }
 
-fn write_churn_state(path: &Path, sources: &CacheDigest, streak: u32) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn write_churn_state(record: &ChurnRecord, streak: u32) -> Result<()> {
+    if let Some(parent) = record.path.parent() {
         std::fs::create_dir_all(parent)
             .wrap_err("failed to create the incremental state directory")?;
     }
     let state = ChurnState {
         version: CHURN_STATE_VERSION,
-        sources: sources.key(),
+        sources: record.sources.key(),
         streak,
-        dep_info: read_churn_state(path).and_then(|previous| previous.dep_info),
+        dep_info: read_churn_state(&record.path).and_then(|previous| previous.dep_info),
+        head: record.head.clone(),
     };
-    crate::util::write_advisory(path, &serde_json::to_vec(&state)?)
+    crate::util::write_advisory(&record.path, &serde_json::to_vec(&state)?)
         .wrap_err("failed to record what this crate last compiled")
 }
 
@@ -3032,6 +3127,56 @@ fn restore_dep_info(compilation: &Compilation<'_>, outputs: &RustcOutputs) {
     };
     if outputs.dep_info.parent().is_some_and(Path::is_dir) {
         let _ = std::fs::write(&outputs.dep_info, dep_info);
+    }
+}
+
+/// Whether the crate Cargo is compiling has tracked files that differ from
+/// HEAD: `git status` over its package directory, untracked files left out.
+///
+/// A check that cannot run answers yes and says why, keeping the crate on the
+/// edit path it took before HEAD was consulted at all.
+fn crate_has_uncommitted_changes() -> bool {
+    let Some(package) = std::env::var_os("CARGO_MANIFEST_DIR") else {
+        session::report_shim_debug(
+            "uncommitted changes were not checked: CARGO_MANIFEST_DIR is unset",
+        );
+        return true;
+    };
+    let status = Command::new("git")
+        .current_dir(&package)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+            "--",
+            ".",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match status {
+        Ok(output) if output.status.success() => !output.stdout.is_empty(),
+        Ok(output) => {
+            session::report_shim_debug(&format!(
+                "uncommitted changes were not checked in {}: git status {}: {}",
+                Path::new(&package).display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+            true
+        }
+        Err(error) => {
+            session::report_shim_debug(&format!(
+                "uncommitted changes were not checked in {}: {error}",
+                Path::new(&package).display()
+            ));
+            true
+        }
     }
 }
 
@@ -3558,7 +3703,7 @@ fn selected_clippy_config(working_dir: &Path) -> Option<PathBuf> {
 /// Read straight off the argument list, because this runs before anything
 /// parses: the parser's own debug-map rule is exactly what the flag
 /// satisfies, so it has to be present going in.
-fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsString]> {
+pub(crate) fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsString]> {
     if !cfg!(target_os = "macos") || !cache_links {
         return Cow::Borrowed(arguments);
     }
@@ -3599,42 +3744,98 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
                 .filter(|root| root.is_absolute() && out_dir.starts_with(root))
         })
         .unwrap_or_else(|| out_dir.clone());
-    // ld64 resolves archive paths through Cargo's target symlink before
-    // recording them, so the prefix must use the same physical spelling.
-    let prefix = std::fs::canonicalize(&prefix).unwrap_or(prefix);
+    // rustc canonicalizes every `--extern` path before it hands the rlib to
+    // the linker, so through Cargo's target symlink those archives reach ld64
+    // under the physical target. An rlib rustc finds through `-L`, and the
+    // objects in `--out-dir`, keep the spelling they were given. So the prefix
+    // is that directory's physical spelling, and every target path below it a
+    // native link reads is given that spelling too: one prefix then strips
+    // them all, and the debug map names neither the checkout nor the managed
+    // target's digest. The files are the same ones, reached without the
+    // symlink.
+    let logical = prefix;
+    let prefix = std::fs::canonicalize(&logical).unwrap_or_else(|_| logical.clone());
     let mut extended = arguments.to_vec();
-    // Direct object paths use rustc's output spelling while archive paths are
-    // canonicalized by ld64. Give both the same spelling so one prefix covers
-    // them. This still writes through Cargo's target symlink to the same files.
     let native_output = arguments.iter().enumerate().any(|(index, argument)| {
         argument == "--test"
-            || matches!(
-                argument.to_str(),
-                Some("--crate-type=bin" | "--crate-type=proc-macro")
-            )
+            || argument
+                .to_str()
+                .and_then(|argument| argument.strip_prefix("--crate-type="))
+                .is_some_and(links_natively)
             || (argument == "--crate-type"
                 && arguments
                     .get(index + 1)
-                    .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+                    .and_then(|value| value.to_str())
+                    .is_some_and(links_natively))
     });
-    if native_output && let Ok(output) = std::fs::canonicalize(&out_dir) {
-        for index in 0..extended.len() {
-            if extended[index] == "--out-dir" {
-                if let Some(value) = extended.get_mut(index + 1) {
-                    *value = output.as_os_str().to_owned();
-                }
-            } else if extended[index]
-                .to_str()
-                .is_some_and(|arg| arg.starts_with("--out-dir="))
-            {
-                let mut value = OsString::from("--out-dir=");
-                value.push(&output);
-                extended[index] = value;
+    if native_output && prefix != logical {
+        let mut previous: Option<OsString> = None;
+        for argument in &mut extended {
+            let respelled = argument.to_str().and_then(|text| {
+                let after = previous.as_ref().and_then(|value| value.to_str());
+                physical_spelling(text, after, &logical, &prefix)
+            });
+            previous = Some(argument.clone());
+            if let Some(respelled) = respelled {
+                *argument = respelled.into();
             }
         }
     }
     extended.push(format!("-Clink-arg=-Wl,-oso_prefix,{}/", prefix.display()).into());
     Cow::Owned(extended)
+}
+
+/// Whether a `--crate-type` value is linked by the platform linker.
+fn links_natively(crate_types: &str) -> bool {
+    crate_types
+        .split(',')
+        .any(|kind| matches!(kind, "bin" | "proc-macro" | "cdylib" | "dylib"))
+}
+
+/// `argument` with a path under `logical` spelled under `physical` instead, or
+/// `None` when it names no such path. `previous` is the argument before it,
+/// for the value of a flag given apart from it: `--out-dir`, `-L`, `--extern`.
+fn physical_spelling(
+    argument: &str,
+    previous: Option<&str>,
+    logical: &Path,
+    physical: &Path,
+) -> Option<String> {
+    let respell = |path: &str| -> Option<String> {
+        let rest = Path::new(path).strip_prefix(logical).ok()?;
+        Some(physical.join(rest).to_str()?.to_owned())
+    };
+    // `-L [KIND=]PATH`, attached or apart.
+    let search = |value: &str| -> Option<String> {
+        match value.split_once('=') {
+            Some((kind, path)) => Some(format!("{kind}={}", respell(path)?)),
+            None => respell(value),
+        }
+    };
+    // `--extern NAME=PATH`, with or without the path.
+    let external = |value: &str| -> Option<String> {
+        let (name, path) = value.split_once('=')?;
+        Some(format!("{name}={}", respell(path)?))
+    };
+    match previous {
+        Some("--out-dir") => return respell(argument),
+        Some("-L") => return search(argument),
+        Some("--extern") => return external(argument),
+        _ => {}
+    }
+    if let Some(value) = argument.strip_prefix("--out-dir=") {
+        return respell(value).map(|path| format!("--out-dir={path}"));
+    }
+    if let Some(value) = argument.strip_prefix("--extern=") {
+        return external(value).map(|value| format!("--extern={value}"));
+    }
+    if let Some(value) = argument
+        .strip_prefix("-L")
+        .filter(|value| !value.is_empty())
+    {
+        return search(value).map(|value| format!("-L{value}"));
+    }
+    None
 }
 
 fn linker_for(invocation: &RustcInvocation) -> Result<Option<LinkerIdentity>> {

@@ -166,6 +166,14 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "unsafe-allow-abi-mismatch",
 ];
 
+/// LLVM options `-C llvm-args` may carry. LLVM takes arbitrary options there,
+/// and some read files or change what the backend writes beside the object,
+/// so only ones described completely by their text are modeled.
+///
+/// `-addrsig` adds an address-significance table to each object, which lets
+/// lld fold identical functions whose addresses are never compared.
+const SUPPORTED_LLVM_ARGUMENTS: &[&str] = &["-addrsig"];
+
 const NATIVE_DIRECTORY_PREDICTION_PREFIX: &str = "@native-directory:";
 const MAX_PREDICTED_INPUTS: usize = 16 * 1024;
 // A compact payload is capped on the wire by the protocol. Bound its expanded
@@ -415,6 +423,14 @@ enum Argument {
     Rpath(String),
 }
 
+impl Argument {
+    /// Whether this is a `-C linker` selection: the program a link would run,
+    /// named by its path on this host.
+    fn selects_linker(&self) -> bool {
+        matches!(self, Self::Plain(value) if value.starts_with("--codegen=linker="))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Emit {
     kind: String,
@@ -547,10 +563,10 @@ impl RustcInvocation {
     pub fn portable_install_name(&self, outputs: &RustcOutputs) -> Option<String> {
         if !cfg!(target_os = "macos")
             || self.link_output != LinkOutput::NativeProcMacro
-            || self
-                .arguments
-                .iter()
-                .any(|arg| matches!(arg, Argument::InstallName(_)))
+            || self.arguments.iter().any(|arg| {
+                matches!(arg, Argument::InstallName(_))
+                    || matches!(arg, Argument::Plain(flag) if flag == "-Zosx-rpath-install-name")
+            })
         {
             return None;
         }
@@ -1780,10 +1796,19 @@ impl<'a> Parser<'a> {
                 // Cargo passes `force-unstable-if-unmarked` to every standard
                 // library unit under `-Zbuild-std`. It changes the stability
                 // recorded in the crate's metadata, so it stays in the key.
-                "embed-metadata=no"
+                // `binary-dep-depinfo` adds the dependency artifacts rustc
+                // loaded, sysroot crates included, to the dep-info it writes.
+                // Those files are inputs the key already digests; the flag
+                // changes only the dep-info, which is stored and restored like
+                // any other output.
+                // `osx-rpath-install-name` names a macOS dylib `@rpath/<file>`
+                // rather than its absolute output path: a switch, keyed as written.
+                "binary-dep-depinfo"
+                | "embed-metadata=no"
                 | "embed-metadata=yes"
                 | "force-unstable-if-unmarked"
                 | "shell-argfiles"
+                | "osx-rpath-install-name"
                 | "unstable-options" => {
                     self.parsed.push(Argument::Plain(format!("-Z{option}")));
                     return Ok(());
@@ -1808,6 +1833,18 @@ impl<'a> Parser<'a> {
             // directory's place, kept verbatim like `--remap-path-prefix`'s
             // destination.
             if option.starts_with("remap-cwd-prefix=") {
+                self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                return Ok(());
+            }
+            // Which of a panic's file, line, and column the binary records:
+            // `none`, or a list of them. The text is the whole of it.
+            if let Some(details) = option.strip_prefix("location-detail=")
+                && (details == "none"
+                    || (!details.is_empty()
+                        && details
+                            .split(',')
+                            .all(|detail| matches!(detail, "file" | "line" | "column"))))
+            {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));
                 return Ok(());
             }
@@ -1971,6 +2008,20 @@ impl<'a> Parser<'a> {
                 flag: "-Cprofile-use".into(),
                 path,
             });
+            return Ok(());
+        }
+        if name == "llvm-args" {
+            let arguments = value.split_once('=').map_or("", |(_, arguments)| arguments);
+            let mut listed = arguments.split_whitespace().peekable();
+            if listed.peek().is_none()
+                || !listed.all(|argument| SUPPORTED_LLVM_ARGUMENTS.contains(&argument))
+            {
+                return Err(BypassReason::UnknownCodegenOption(format!(
+                    "llvm-args={arguments}"
+                )));
+            }
+            self.parsed
+                .push(Argument::Plain(format!("--codegen={value}")));
             return Ok(());
         }
         if SUPPORTED_CODEGEN_OPTIONS.binary_search(&name).is_err()
@@ -2342,15 +2393,15 @@ impl<'a> Parser<'a> {
                 "link-arg=-fuse-ld={selection}"
             )));
         }
-        if self.parsed.iter().any(|argument| {
-            matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker="))
-        }) && !matches!(
-            link_output,
-            LinkOutput::Library
-                | LinkOutput::NativeExecutable
-                | LinkOutput::NativeProcMacro
-                | LinkOutput::NativeSharedLibrary
-        ) {
+        if self.parsed.iter().any(Argument::selects_linker)
+            && !matches!(
+                link_output,
+                LinkOutput::Library
+                    | LinkOutput::NativeExecutable
+                    | LinkOutput::NativeProcMacro
+                    | LinkOutput::NativeSharedLibrary
+            )
+        {
             return Err(BypassReason::UnknownCodegenOption("linker".into()));
         }
         // `-Clinker-flavor` tells rustc how to drive the linker, which no
@@ -2801,10 +2852,18 @@ impl<'a> ActionBuilder<'a> {
 
     fn invocation_descriptor(&self) -> Result<InvocationDescriptor, BypassReason> {
         self.validate_mappings()?;
+        // A library compilation runs no linker, so the program a `-C linker`
+        // selection names, a path on this host, says nothing about its output.
+        // cargo-zigbuild names its `zig cc` wrapper under `$HOME`, which a
+        // sandboxed checkout has to itself: keyed, that path set the same cross
+        // check apart in every checkout and on the host, and none looked up
+        // what another had stored.
+        let library = self.invocation.link_output == LinkOutput::Library;
         let arguments = self
             .invocation
             .arguments
             .iter()
+            .filter(|argument| !(library && argument.selects_linker()))
             .map(|argument| self.normalize_argument(argument))
             .collect::<Result<Vec<_>, _>>()?;
         let required_inputs = self
