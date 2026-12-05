@@ -20,12 +20,12 @@ use crate::session;
 use eyre::{Context, Result, bail};
 use mbx_cache_cc::{
     CcAction, CcActionContext, CcBypassReason, CcCompilerFamily, CcCompilerIdentity, CcDepfile,
-    CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage, environment_inputs_for,
+    CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage, NixStoreDriver,
     is_system_path, manifest_snapshot,
 };
 use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
-    CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, PathAliases, PathMapping,
+    CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, NIX_STORE, PathAliases, PathMapping,
     RecordedFileDigest, RemoteActionResult, RestoreStats, canonical_json, normalize_mapped_path,
 };
 use std::borrow::Cow;
@@ -76,11 +76,7 @@ pub fn compile(
     // one it needs; the caller's is written by the shim once the files this
     // compilation read are known.
     let compiler_arguments = invocation.compiler_arguments(arguments);
-    let mut environment = environment_inputs_for(
-        |name| std::env::var(name).ok(),
-        invocation.sysroot(),
-        identity.family,
-    )?;
+    let mut environment = invocation.environment_inputs(std::env::vars_os(), &identity)?;
     // Zigbuild's wrapper contributes argv before our argv begins. Its verbose
     // probe cannot describe all of those flags, even with the same target.
     if let Some(driver) = late_driver {
@@ -1083,7 +1079,39 @@ fn compiler_identity(compiler: &OsStr, language: CcLanguage) -> Result<CcCompile
         version_text: probe,
         target,
         assembler,
+        nix: nix_store_driver(&executable, Path::new(NIX_STORE))?,
     })
+}
+
+/// Where a driver that resolves into the Nix store lives, and whether it is a
+/// nixpkgs cc-wrapper.
+///
+/// The canonical path is the identity: `CC` usually names the wrapper through
+/// a profile or `bin` symlink, and the store entry it resolves into is what
+/// names its content. A cc-wrapper marks itself with `nix-support/orig-cc`,
+/// which records the compiler it wraps. A driver that cannot be resolved, or a
+/// marker that cannot be looked for, is an identity that cannot be
+/// established rather than one outside the store.
+fn nix_store_driver(
+    executable: &Path,
+    store: &Path,
+) -> Result<Option<NixStoreDriver>, CcBypassReason> {
+    let unavailable = |path: &Path, error: std::io::Error| {
+        CcBypassReason::CompilerIdentityUnavailable(format!("{}: {error}", path.display()))
+    };
+    let path = std::fs::canonicalize(executable).map_err(|error| unavailable(executable, error))?;
+    let Some(entry) = path
+        .strip_prefix(store)
+        .ok()
+        .and_then(|rest| rest.components().next())
+    else {
+        return Ok(None);
+    };
+    let marker = store.join(entry).join("nix-support/orig-cc");
+    let cc_wrapper = marker
+        .try_exists()
+        .map_err(|error| unavailable(&marker, error))?;
+    Ok(Some(NixStoreDriver { path, cc_wrapper }))
 }
 
 /// Ask `cl.exe` for its `_MSC_VER`, `_MSC_FULL_VER` and `_MSC_BUILD` by
