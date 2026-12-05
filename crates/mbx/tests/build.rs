@@ -3783,6 +3783,10 @@ enum Generated {
     /// it. The first is keyed to its checkout; the second is what the remapping
     /// is for.
     Dependent,
+    /// Includes generated code through a variable of its build's own rather
+    /// than `OUT_DIR`, as Bun's `BUN_CODEGEN_DIR` is: the build script writes
+    /// the sources and hands rustc their directory as `CODEGEN_DIR`.
+    Named,
 }
 
 /// Write a build-script fixture that leaves an observable execution count and
@@ -4211,6 +4215,74 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
         "replayed directives retained the publishing checkout: {replayed}"
     );
     assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
+}
+
+/// A build script that writes something different to stderr on every run,
+/// as cmake's timings and a job's jobserver fifo do. A checkout whose
+/// prediction is gone runs it again, and its result conflicts with the one
+/// stored for the same key. The run keeps the stored result, says what
+/// differed, and records the prediction, so the next build restores it
+/// instead of running the script on every build.
+#[test]
+fn a_noisy_build_script_keeps_the_stored_result_and_restores_it_next_time() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    for project in [first.path(), second.path()] {
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"noisy-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("build.rs"),
+            "use std::{env, fs, path::PathBuf, time::SystemTime};\n\
+             fn main() {\n\
+                 let count = PathBuf::from(\"runs\");\n\
+                 let runs = fs::read_to_string(&count).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
+                 fs::write(count, runs.to_string()).unwrap();\n\
+                 println!(\"cargo:rerun-if-changed=build.rs\");\n\
+                 eprintln!(\"configured in {:?}\", SystemTime::now());\n\
+                 let out = PathBuf::from(env::var_os(\"OUT_DIR\").unwrap());\n\
+                 fs::write(out.join(\"generated.rs\"), \"pub const VALUE: u32 = 1;\\n\").unwrap();\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/lib.rs"),
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+        )
+        .unwrap();
+        generate_lockfile(project);
+    }
+    let build = |project: &Path, name: &str| {
+        build_with(
+            project,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &[("MBX_CACHE_LINKS", "0")],
+        )
+    };
+
+    build(first.path(), "first");
+    // The prediction is retired, as a full task manifest retires it.
+    std::fs::remove_dir_all(store.path().join("actions/task-manifests/v1")).unwrap();
+    let (_, conflicted) = build(second.path(), "conflicted");
+    assert!(
+        conflicted.contains("noisy-fixture build script: kept the result already stored")
+            && conflicted.contains("stderr"),
+        "the run should keep the stored result and say its stderr differed: {conflicted}"
+    );
+    std::fs::remove_dir_all(second.path().join("target")).unwrap();
+    let (restored, stderr) = build(second.path(), "restored");
+
+    assert_eq!(
+        std::fs::read_to_string(second.path().join("runs")).unwrap(),
+        "1",
+        "the build script ran again instead of restoring the kept result: {restored}\n{stderr}"
+    );
 }
 
 /// An OUT_DIR that is wide and deep, with repeated and empty files, restores
@@ -5784,6 +5856,58 @@ fn changed_declared_environment_executes_build_script_again() {
     );
 }
 
+/// `mbx analyze` explains a build-script run's miss the way it explains a
+/// compilation's (docs/analyze.md, "What it compares against"): against the
+/// earlier recording of the same run, naming the part of the key that changed.
+/// Here that is the variable the script declared with `rerun-if-env-changed`.
+#[test]
+fn analyze_names_the_declared_variable_behind_a_build_script_miss() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_execution_cached_project(project.path(), true);
+    // The script's own link is not under test. With links cached, a host
+    // linker mbx cannot identify (a Nix cc-wrapper) bypasses
+    // the script's compilation and no launcher is installed, so the run is never
+    // recorded; the execution-only path installs it whatever the linker is.
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &[("EXECUTION_CACHE_MODE", "first"), ("MBX_CACHE_LINKS", "0")],
+    );
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &[("EXECUTION_CACHE_MODE", "second"), ("MBX_CACHE_LINKS", "0")],
+    );
+    let output = mbx_command()
+        .current_dir(project.path())
+        .arg("analyze")
+        .env("MBX_CACHE_DIR", store.path())
+        .output()
+        .expect("mbx should run");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "analyze failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cause = report
+        .split("\n\n")
+        .find(|group| group.contains("execution-cache-fixture build script"))
+        .unwrap_or_else(|| {
+            panic!("the build script's miss should be charged to a cause: {report}")
+        });
+    assert!(
+        cause.contains("environment changed (1)")
+            && cause.contains("changed: EXECUTION_CACHE_MODE (1)"),
+        "the miss should name the declared variable that changed: {report}"
+    );
+}
+
 #[test]
 fn build_script_without_declared_inputs_uses_the_package_tree() {
     let store = tempfile::tempdir().unwrap();
@@ -5985,6 +6109,21 @@ fn write_generated_project(directory: &Path, generated: Generated) {
             "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
              pub const WHERE: &str = env!(\"OUT_DIR\");\n\
              pub fn value() -> u32 { VALUE }\n"
+                .to_string()
+        }
+        Generated::Named => {
+            std::fs::write(
+                directory.join("build.rs"),
+                "use std::{env, fs, path::PathBuf};\n\
+                 fn main() {\n\
+                 \u{20}   let codegen = PathBuf::from(env::var(\"OUT_DIR\").unwrap()).join(\"codegen\");\n\
+                 \u{20}   fs::create_dir_all(&codegen).unwrap();\n\
+                 \u{20}   fs::write(codegen.join(\"generated.rs\"), \"pub const VALUE: u32 = 7;\\n\").unwrap();\n\
+                 \u{20}   println!(\"cargo:rustc-env=CODEGEN_DIR={}\", codegen.display());\n\
+                 }\n",
+            )
+            .unwrap();
+            "include!(concat!(env!(\"CODEGEN_DIR\"), \"/generated.rs\"));\npub fn value() -> u32 { VALUE }\n"
                 .to_string()
         }
         Generated::Divergent => {
@@ -6286,6 +6425,24 @@ pub fn write_to_out_dir(input: TokenStream) -> TokenStream {
     }
 }
 
+/// A crate may read generated sources through a variable of its build's own
+/// rather than `OUT_DIR`, as Bun's crates read `BUN_CODEGEN_DIR`. The value is
+/// a path in the checkout and the key keeps it, so by default the compilation
+/// is keyed to its checkout. Naming the variable in `MBX_SHARE_ENV` shares its
+/// directory exactly as `OUT_DIR` is shared: both checkouts hand rustc the same
+/// content-addressed copy, and the key keeps that literal path.
+#[test]
+fn a_compilation_reading_a_named_generated_directory_shares_when_the_name_is_shared() {
+    assert!(
+        !two_checkouts_share(Generated::Named, &[]),
+        "a variable nobody named stays keyed to its checkout"
+    );
+    assert!(
+        two_checkouts_share(Generated::Named, &[("MBX_SHARE_ENV", "CODEGEN_DIR")]),
+        "a compilation reading a shared generated directory was not shared"
+    );
+}
+
 /// A build script may declare a dependence on `OUT_DIR` itself, as the
 /// `build-rs` crate does. The shim swaps `OUT_DIR` for a stable copy while
 /// rustc runs, and the declaration must neither read as a changed input nor
@@ -6338,6 +6495,77 @@ fn a_compilation_reading_divergent_generated_sources_is_not_shared() {
     assert!(
         !two_checkouts_share(Generated::Divergent, &[]),
         "generated sources carrying the checkout path were shared"
+    );
+}
+
+/// A build driven by `mbx exec` runs its Rust compilations through the same
+/// rustc shim `mbx build` does, so a compilation that reads build-script
+/// output gets the same stable `OUT_DIR`: two roots whose generated sources
+/// match share one result, as two checkouts do under Cargo.
+#[test]
+fn an_out_dir_reader_under_exec_shares_between_roots() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    std::fs::create_dir_all(directory.join("shims")).unwrap();
+    let shim = mbx::session::install_shim(
+        Path::new(env!("CARGO_BIN_EXE_mbx")),
+        &directory.join("shims"),
+        mbx::session::ShimLink::Tracking,
+    )
+    .unwrap();
+    let mut hits = Vec::new();
+    // One project in two build roots, as two Nix builds of one derivation
+    // are: the exec identity names the project, not where it is.
+    for name in ["first", "second"] {
+        let root = directory.join(name).join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(
+            root.join("out/generated.rs"),
+            "pub const GENERATED: u32 = 7;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+        )
+        .unwrap();
+        let report = directory.join(format!("{name}.json"));
+        let output = mbx_command()
+            .current_dir(&root)
+            .env("MBX_CACHE_DIR", directory.join("cache"))
+            .env("MBX_STATS_REPORT", &report)
+            .env("MBX_GC_AUTO", "0")
+            .env("MBX_LEARNED_INCREMENTAL", "0")
+            .env("OUT_DIR", root.join("out"))
+            .args(["exec", "--project-root"])
+            .arg(&root)
+            .arg("--")
+            .arg(&shim)
+            .arg("rustc")
+            .args([
+                "--crate-name=fixture",
+                "--crate-type=lib",
+                "--emit=dep-info,metadata",
+                "--out-dir=target",
+                "src/lib.rs",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        hits.push(count(&stats, "hits"));
+    }
+    assert_eq!(
+        hits,
+        [0, 1],
+        "the second root should restore the first root's compilation"
     );
 }
 
