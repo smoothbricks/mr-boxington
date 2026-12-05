@@ -4267,7 +4267,7 @@ fn gc_collects_prediction_index_entry_with_its_action_result_and_keeps_live_ones
         + size(results.path_for(&new).unwrap())
         + size(new_pred_path.clone());
 
-    let budget = new_bytes + size(results.path_for(&old).unwrap()) + size(old_pred_path.clone());
+    let budget = new_bytes + size(old_pred_path.clone());
     let dry = gc_dry_run(store, budget).unwrap();
     assert_eq!(dry.removed_objects, 3);
     assert_eq!(dry.removed_action_results, 1);
