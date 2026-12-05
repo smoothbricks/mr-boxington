@@ -719,7 +719,8 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
-    let socket = directory.path().join("agent.sock");
+    let session_dir = crate::session::create_session_dir().unwrap();
+    let socket = session_dir.path().join("agent.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let agent = std::thread::spawn(move || {

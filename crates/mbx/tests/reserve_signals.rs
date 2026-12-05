@@ -9,7 +9,7 @@ mod unix {
     use std::fs;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::Path;
-    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -117,32 +117,6 @@ while :; do sleep 0.05; done
         }
     }
 
-    fn wait_for(path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if path.exists() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("{} was not created", path.display());
-    }
-
-    fn wait_child(child: &mut Child) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                return status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("child did not exit");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     /// Whether a second whole-budget reservation is admitted. `false` means it
     /// was seen waiting for capacity, not merely that it was slow to start.
     fn probe_admitted(root: &Path) -> bool {
@@ -168,7 +142,6 @@ while :; do sleep 0.05; done
         }
         panic!("the probe neither ran nor reached the capacity wait");
     }
-
     #[test]
     fn group_signals_keep_the_lease_until_the_command_exits() {
         for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
@@ -179,16 +152,16 @@ while :; do sleep 0.05; done
                     .args(["reserve", "--cpus", "2", "--", "sh", "-c", SLOW_STOP, "sh"])
                     .arg(root),
             );
-            wait_for(&root.join("ready"));
+            support::wait_for_path(&root.join("ready"));
 
             job.signal(signal);
-            let status = wait_child(&mut job);
+            let status = job.wait().unwrap();
             assert_eq!(
                 status.signal(),
                 Some(signal),
                 "signal {signal}: the invoker ends by the signal, got {status}"
             );
-            wait_for(&root.join("stopping"));
+            support::wait_for_path(&root.join("stopping"));
             assert!(
                 !probe_admitted(root),
                 "signal {signal}: the lease was released while the command was stopping"
@@ -275,7 +248,7 @@ while :; do sleep 0.05; done
                     }
                 })
             };
-            let status = wait_child(&mut job);
+            let status = job.wait().unwrap();
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             sender.join().unwrap();
             assert!(status.success(), "round {round}: got {status}");
@@ -292,7 +265,7 @@ while :; do sleep 0.05; done
                 .args(["reserve", "--cpus", "2", "--", "sh", "-c", SLOW_STOP, "sh"])
                 .arg(root),
         );
-        wait_for(&root.join("ready"));
+        support::wait_for_path(&root.join("ready"));
 
         clear_stamps(root);
         let mut waiter = Group::spawn(
@@ -302,7 +275,7 @@ while :; do sleep 0.05; done
         );
         wait_for_queue(root);
         waiter.signal(libc::SIGTERM);
-        let status = wait_child(&mut waiter);
+        let status = waiter.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status}");
         // The waiter's own worker must be gone too, or it would run the
         // command once the holder lets go.

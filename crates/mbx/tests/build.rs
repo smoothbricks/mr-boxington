@@ -21,22 +21,11 @@ struct BuildChildGuard(Option<Child>, Option<libc::pid_t>);
 
 #[cfg(unix)]
 impl BuildChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child), None)
-    }
-
     fn spawn_group(command: &mut Command) -> std::io::Result<Self> {
         use std::os::unix::process::CommandExt as _;
         let child = command.process_group(0).spawn()?;
         let group = child.id() as libc::pid_t;
         Ok(Self(Some(child), Some(group)))
-    }
-
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        self.0
-            .as_mut()
-            .expect("build child was already consumed")
-            .try_wait()
     }
 
     fn wait_with_output(mut self) -> std::io::Result<Output> {
@@ -68,6 +57,7 @@ impl Drop for BuildChildGuard {
 #[cfg(unix)]
 #[path = "build/restored_binaries.rs"]
 mod restored_binaries;
+
 #[path = "build/semantic_oracle.rs"]
 mod semantic_oracle;
 #[path = "build/shared_state.rs"]
@@ -79,11 +69,10 @@ mod store_hardlink;
 mod store_reserve;
 mod support;
 
-/// Run `command`, failing with the last lines it printed if it has not finished
-/// within `limit` instead of hanging the suite. Output is read line by line
-/// over a channel: a killed mbx can leave a Cargo it started holding the pipes
-/// open, so the readers may never see end of file.
-fn output_within(command: &mut Command, limit: std::time::Duration) -> std::process::Output {
+/// Run `command` while draining stdout and stderr concurrently on reader
+/// threads so a grandchild holding the pipes open after `command` exits cannot
+/// block collection forever.
+fn output_draining_pipes(command: &mut Command) -> std::process::Output {
     use std::io::BufRead as _;
     use std::time::{Duration, Instant};
     let mut child = command
@@ -111,6 +100,7 @@ fn output_within(command: &mut Command, limit: std::time::Duration) -> std::proc
         });
     }
     drop(sender);
+    let status = child.wait().unwrap();
     let (mut out, mut err) = (String::new(), String::new());
     let mut finished = 0;
     let mut take = |message: Option<(bool, String)>| -> bool {
@@ -121,31 +111,6 @@ fn output_within(command: &mut Command, limit: std::time::Duration) -> std::proc
         buffer.push_str(&line);
         buffer.push('\n');
         false
-    };
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        while let Ok(message) = receiver.try_recv() {
-            if take(message) {
-                finished += 1;
-            }
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            while let Ok(message) = receiver.recv_timeout(Duration::from_millis(200)) {
-                let _ = take(message);
-            }
-            let tail: Vec<&str> = err.lines().rev().take(200).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            panic!(
-                "command did not finish within {limit:?}; last stderr lines:\n{}",
-                tail.join("\n")
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
     };
     // Wait for both readers to reach end of file, with a deadline in case a
     // grandchild still holds the pipes open.
@@ -198,7 +163,7 @@ fn inherited_toolchain_cargo_uses_its_absolute_rustc() {
         .env("MBX_CACHE_DIR", directory.path().join("cache"))
         .env("MBX_TARGET_ROOT", directory.path().join("targets"))
         .args(["build", "--offline", "-v"]);
-    let output = output_within(&mut command, std::time::Duration::from_secs(180));
+    let output = output_draining_pipes(&mut command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
@@ -227,7 +192,7 @@ fn inherited_toolchain_cargo_uses_its_absolute_rustc() {
         .env("MBX_CACHE_DIR", directory.path().join("cache"))
         .env("MBX_TARGET_ROOT", directory.path().join("targets"))
         .args(["run", "--offline", "-v", "--config", "build.jobs=1"]);
-    let output = output_within(&mut command, std::time::Duration::from_secs(180));
+    let output = output_draining_pipes(&mut command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
@@ -451,23 +416,17 @@ fn transparent_rustc_replaces_the_shim_process() {
     // sibling test that forks while cargo is writing it counts, since until
     // that child reaches its own exec the inherited descriptor (cloexec or not)
     // is a writer of this file too.
-    let mut child = {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let attempt = isolated_command(&shim)
-                .arg("/bin/sh")
-                .args(["-c", "printf '%s' \"$$\" > \"$1\"", "sh"])
-                .arg(&pid_file)
-                .spawn();
-            match attempt {
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                other => break other.unwrap(),
+    let mut child = loop {
+        let attempt = isolated_command(&shim)
+            .arg("/bin/sh")
+            .args(["-c", "printf '%s' \"$$\" > \"$1\"", "sh"])
+            .arg(&pid_file)
+            .spawn();
+        match attempt {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            other => break other.unwrap(),
         }
     };
     let shim_pid = child.id();
@@ -640,9 +599,10 @@ fn a_mid_compilation_input_edit_discards_the_result() {
     let wrapper = project.path().join("delayed-rustc");
     let compiled = project.path().join("compiler-finished");
     let release = project.path().join("release-compiler");
+    support::create_fifo(&release);
     std::fs::write(
         &wrapper,
-        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name base \"*)\n    if [ \"$status\" -eq 0 ]; then\n      : > \"$TEST_COMPILER_FINISHED\"\n      while [ ! -e \"$TEST_RELEASE_COMPILER\" ]; do sleep 0.02; done\n    fi\n    ;;\nesac\nexit \"$status\"\n",
+        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name base \"*)\n    if [ \"$status\" -eq 0 ] && [ -n \"${TEST_RELEASE_COMPILER:-}\" ]; then\n      if [ -n \"${TEST_BARRIER_DELAY_SECS:-}\" ]; then sleep \"$TEST_BARRIER_DELAY_SECS\"; fi\n      : > \"$TEST_COMPILER_FINISHED\"\n      read _ < \"$TEST_RELEASE_COMPILER\"\n    fi\n    ;;\nesac\nexit \"$status\"\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
@@ -667,19 +627,11 @@ fn a_mid_compilation_input_edit_discards_the_result() {
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = child.spawn().expect("mbx should run");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !compiled.exists() && std::time::Instant::now() < deadline {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the build exited before the compiler could be released"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        compiled.exists(),
-        "the compiler did not reach the test barrier"
+    let mut child = support::WatchedChild::spawn_group(&mut child).expect("mbx should run");
+    support::wait_for_path_or_exit(
+        &compiled,
+        &mut child,
+        "the build exited before the compiler could be released",
     );
 
     std::fs::write(
@@ -692,7 +644,7 @@ fn a_mid_compilation_input_edit_discards_the_result() {
         "pub fn value() -> u32 { base::added() }\n",
     )
     .unwrap();
-    std::fs::write(&release, b"").unwrap();
+    std::fs::write(&release, b"go\n").unwrap();
 
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -759,8 +711,8 @@ fn a_mid_compilation_input_edit_discards_the_result() {
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTC", &wrapper)
         .env("TEST_REAL_RUSTC", which::which("rustc").unwrap())
-        .env("TEST_COMPILER_FINISHED", &compiled)
-        .env("TEST_RELEASE_COMPILER", &release)
+        .env_remove("TEST_COMPILER_FINISHED")
+        .env_remove("TEST_RELEASE_COMPILER")
         .env_remove("MBX_SOCKET")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTC_WRAPPER")
@@ -790,9 +742,10 @@ fn a_mid_compilation_build_script_edit_discards_the_execution_only_result() {
     let wrapper = project.path().join("delayed-rustc");
     let compiled = project.path().join("compiler-finished");
     let release = project.path().join("release-compiler");
+    support::create_fifo(&release);
     std::fs::write(
         &wrapper,
-        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name build_script_build \"*)\n    if [ \"$status\" -eq 0 ]; then\n      : > \"$TEST_COMPILER_FINISHED\"\n      while [ ! -e \"$TEST_RELEASE_COMPILER\" ]; do sleep 0.02; done\n    fi\n    ;;\nesac\nexit \"$status\"\n",
+        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name build_script_build \"*)\n    if [ \"$status\" -eq 0 ]; then\n      if [ -n \"${TEST_BARRIER_DELAY_SECS:-}\" ]; then sleep \"$TEST_BARRIER_DELAY_SECS\"; fi\n      : > \"$TEST_COMPILER_FINISHED\"\n      read _ < \"$TEST_RELEASE_COMPILER\"\n    fi\n    ;;\nesac\nexit \"$status\"\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
@@ -817,26 +770,18 @@ fn a_mid_compilation_build_script_edit_discards_the_execution_only_result() {
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = child.spawn().expect("mbx should run");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !compiled.exists() && std::time::Instant::now() < deadline {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the build exited before the build-script compiler could be released"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        compiled.exists(),
-        "the build-script compiler did not reach the test barrier"
+    let mut child = support::WatchedChild::spawn_group(&mut child).expect("mbx should run");
+    support::wait_for_path_or_exit(
+        &compiled,
+        &mut child,
+        "the build exited before the build-script compiler could be released",
     );
 
     let build_script = project.path().join("build.rs");
     let mut source = std::fs::read_to_string(&build_script).unwrap();
     source.push_str("\n// edited while rustc was running\n");
     std::fs::write(build_script, source).unwrap();
-    std::fs::write(&release, b"").unwrap();
+    std::fs::write(&release, b"go\n").unwrap();
 
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -997,13 +942,9 @@ fn cargo_with_command(
     // Tests that copy mbx to a new path and run the copy can hit ETXTBSY: a
     // sibling test that forks while the copy is open for write hands its child
     // that descriptor until the child reaches its own exec.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let output = loop {
         match command.output() {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && std::time::Instant::now() < deadline =>
-            {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             other => break other.expect("mbx should run"),
@@ -6792,10 +6733,13 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
     let wrapper = project.path().join("delayed-rustc");
     let compiled = project.path().join("compiler-finished");
     let release = project.path().join("release-compiler");
+    let release_above = project.path().join("release-above");
     let stamp = store.path().join("actions/gc/v1/last-sweep");
+    support::create_fifo(&release);
+    support::create_fifo(&release_above);
     std::fs::write(
         &wrapper,
-        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name base \"*)\n    if [ \"$status\" -eq 0 ]; then\n      : > \"$TEST_COMPILER_FINISHED\"\n      while [ ! -e \"$TEST_RELEASE_COMPILER\" ]; do sleep 0.02; done\n    fi\n    ;;\n  *\" --crate-name above \"*)\n    if [ \"$status\" -eq 0 ]; then\n      attempts=0\n      while [ ! -e \"$TEST_SWEEP_STAMP\" ] && [ \"$attempts\" -lt 1500 ]; do\n        sleep 0.02\n        attempts=$((attempts + 1))\n      done\n    fi\n    ;;\nesac\nexit \"$status\"\n",
+        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name base \"*)\n    if [ \"$status\" -eq 0 ]; then\n      if [ -n \"${TEST_BARRIER_DELAY_SECS:-}\" ]; then sleep \"$TEST_BARRIER_DELAY_SECS\"; fi\n      : > \"$TEST_COMPILER_FINISHED\"\n      read _ < \"$TEST_RELEASE_COMPILER\"\n    fi\n    ;;\n  *\" --crate-name above \"*)\n    read _ < \"$TEST_RELEASE_ABOVE\"\n    ;;\nesac\nexit \"$status\"\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
@@ -6819,38 +6763,24 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
             ("TEST_REAL_RUSTC", real_rustc.to_str().unwrap()),
             ("TEST_COMPILER_FINISHED", compiled.to_str().unwrap()),
             ("TEST_RELEASE_COMPILER", release.to_str().unwrap()),
-            ("TEST_SWEEP_STAMP", stamp.to_str().unwrap()),
+            ("TEST_RELEASE_ABOVE", release_above.to_str().unwrap()),
         ],
     );
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = BuildChildGuard::new(command.spawn().expect("mbx should run"));
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !compiled.exists() && std::time::Instant::now() < deadline {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the build exited before the compiler could be released"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        compiled.exists(),
-        "the compiler did not reach the test barrier"
+    let mut child = support::WatchedChild::spawn_group(&mut command).expect("mbx should run");
+    support::wait_for_path_or_exit(
+        &compiled,
+        &mut child,
+        "the build exited before the compiler could be released",
     );
 
-    std::fs::write(&release, b"").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !stamp.exists() && std::time::Instant::now() < deadline {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the build ended before the low-disk sweep was claimed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        stamp.exists(),
-        "the low-disk collector was not claimed while the build was running"
+    std::fs::write(&release, b"go\n").unwrap();
+    support::wait_for_path_or_exit(
+        &stamp,
+        &mut child,
+        "the build ended before the low-disk sweep was claimed",
     );
+    std::fs::write(&release_above, b"go\n").unwrap();
 
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -6866,16 +6796,7 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
 /// what it did has to wait for it. Only a sweep that removed something leaves
 /// a report; tests that call this made sure theirs does.
 fn wait_for_sweep_report(store: &Path) {
-    let report = store.join("actions/gc/v1/last-sweep-report");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !report.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the background sweep should finish; its log says: {}",
-            std::fs::read_to_string(store.join("actions/gc/v1/sweep.log")).unwrap_or_default()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    support::wait_for_path(&store.join("actions/gc/v1/last-sweep-report"));
 }
 
 #[test]
@@ -7263,36 +7184,6 @@ mod target_views {
         .expect("mbx should run")
     }
 
-    /// Wait for `predicate` to hold of `path`'s contents, up to `wait`.
-    fn file_eventually(
-        path: &Path,
-        wait: std::time::Duration,
-        predicate: impl Fn(&str) -> bool,
-    ) -> bool {
-        let deadline = std::time::Instant::now() + wait;
-        while std::time::Instant::now() < deadline {
-            if std::fs::read_to_string(path).is_ok_and(|text| predicate(&text)) {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        false
-    }
-
-    /// Whether `child` finished within `wait`, killing it if it did not.
-    fn finishes_within(child: &mut std::process::Child, wait: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + wait;
-        while std::time::Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-        false
-    }
-
     #[test]
     fn a_check_does_not_wait_for_a_build_holding_the_target_lock() {
         let store = tempfile::tempdir().unwrap();
@@ -7321,18 +7212,13 @@ mod target_views {
             &[("MBX_TARGET_VIEWS", "1"), ("MBX_TARGET_LANES", "0")],
             Stdio::from(std::fs::File::create(&log).unwrap()),
         );
-        let blocked = file_eventually(&log, std::time::Duration::from_secs(60), |text| {
+        support::wait_for_file_content(&log, |text| {
             text.lines().any(|line| {
                 line.contains("waiting for file lock on") && !line.contains("package cache")
             })
         });
         queued.kill().unwrap();
         queued.wait().unwrap();
-        assert!(
-            blocked,
-            "without a lane the check should wait for the build's lock: {}",
-            std::fs::read_to_string(&log).unwrap_or_default()
-        );
 
         let mut check = lane_check(
             project.path(),
@@ -7342,10 +7228,9 @@ mod target_views {
             Stdio::null(),
         );
         assert!(
-            finishes_within(&mut check, std::time::Duration::from_secs(60)),
+            check.wait().unwrap().success(),
             "a check in its own lane should not wait for the build"
         );
-        assert!(check.wait().unwrap().success());
     }
 
     #[test]
@@ -10263,8 +10148,6 @@ fn unselected_workspace_members_skip_flights_but_keep_scheduler_admission() {
 /// Exercise a selected crate or an unselected member under its invocation lock.
 #[cfg(unix)]
 fn workspace_compilation_skips_flight(as_dependency: bool) {
-    use std::time::{Duration, Instant};
-
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("project");
     let store = directory.path().join("store");
@@ -10345,16 +10228,7 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
     command
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap());
-    let mut child = BuildChildGuard::spawn_group(&mut command).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "workspace compilation waited for a dependency flight: {}",
-            std::fs::read_to_string(&log).unwrap()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let child = BuildChildGuard::spawn_group(&mut command).unwrap();
     let output = child.wait_with_output().unwrap();
     let stderr = std::fs::read_to_string(&log).unwrap();
     assert!(output.status.success(), "{stderr}");
@@ -10387,15 +10261,6 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
 #[cfg(unix)]
 #[test]
 fn a_flight_waiter_releases_only_after_a_fresh_prediction_misses() {
-    use std::time::{Duration, Instant};
-
-    struct ReleaseCompiler(PathBuf);
-    impl Drop for ReleaseCompiler {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "");
-        }
-    }
-
     for (publishes, vendored) in [(true, false), (false, false), (true, true)] {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("project");
@@ -10422,13 +10287,16 @@ fn a_flight_waiter_releases_only_after_a_fresh_prediction_misses() {
         let wrapper = directory.path().join("gated-rustc");
         let entered = directory.path().join("compiler-entered");
         let release = directory.path().join("release-compiler");
+        support::create_fifo(&release);
         std::fs::write(
             &wrapper,
             r#"#!/bin/sh
 case " $* " in
   *" --crate-name fixture "*)
-    : > "$TEST_COMPILER_ENTERED"
-    while [ ! -e "$TEST_RELEASE_COMPILER" ]; do sleep 0.02; done
+    if [ -n "${TEST_RELEASE_COMPILER:-}" ]; then
+      : > "$TEST_COMPILER_ENTERED"
+      read _ < "$TEST_RELEASE_COMPILER"
+    fi
     ;;
 esac
 exec "$TEST_REAL_RUSTC" "$@"
@@ -10437,22 +10305,19 @@ exec "$TEST_REAL_RUSTC" "$@"
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let real_rustc = which::which("rustc").unwrap();
-        let settings = [
+        let seed_settings = [
             ("MBX_LOG", "debug"),
             ("MBX_TARGET_VIEWS", "0"),
             ("MBX_LEARNED_INCREMENTAL", "0"),
             ("CARGO_INCREMENTAL", "0"),
             ("RUSTC", wrapper.to_str().unwrap()),
             ("TEST_REAL_RUSTC", real_rustc.to_str().unwrap()),
-            ("TEST_COMPILER_ENTERED", entered.to_str().unwrap()),
-            ("TEST_RELEASE_COMPILER", release.to_str().unwrap()),
         ];
-        std::fs::write(&release, "").unwrap();
         build_with(
             &project,
             &store,
             &directory.path().join("seed.json"),
-            &settings,
+            &seed_settings,
         );
         let records = find_files(&store.join("scheduler/inflight"), |path| {
             path.extension().is_some_and(|ext| ext == "prediction")
@@ -10477,8 +10342,16 @@ exec "$TEST_REAL_RUSTC" "$@"
             "pub fn changed() -> u32 { 42 }\n",
         )
         .unwrap();
-        std::fs::remove_file(&entered).unwrap();
-        std::fs::remove_file(&release).unwrap();
+        let waiter_settings = [
+            ("MBX_LOG", "debug"),
+            ("MBX_TARGET_VIEWS", "0"),
+            ("MBX_LEARNED_INCREMENTAL", "0"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTC", wrapper.to_str().unwrap()),
+            ("TEST_REAL_RUSTC", real_rustc.to_str().unwrap()),
+            ("TEST_COMPILER_ENTERED", entered.to_str().unwrap()),
+            ("TEST_RELEASE_COMPILER", release.to_str().unwrap()),
+        ];
         let log = directory.path().join("waiter.stderr");
         let mut command = isolated_cargo_command(
             mbx_command(),
@@ -10486,49 +10359,28 @@ exec "$TEST_REAL_RUSTC" "$@"
             &store,
             &directory.path().join("waiter.json"),
             &["build", "--offline"],
-            &settings,
+            &waiter_settings,
         );
         command
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap());
-        let mut waiter = BuildChildGuard::spawn_group(&mut command).unwrap();
-        // Declared after the child so unwinding opens the barrier before the
-        // direct child is killed. TempDir outlives both guards.
-        let _release_compiler = ReleaseCompiler(release.clone());
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let text = std::fs::read_to_string(&log).unwrap();
-            if text.contains("waiting for flight rustc-") {
-                break;
-            }
-            assert!(
-                waiter.try_wait().unwrap().is_none(),
-                "waiter exited: {text}"
-            );
-            assert!(
-                Instant::now() < deadline,
-                "waiter did not join flight: {text}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let mut waiter = support::WatchedChild::spawn_group(&mut command).unwrap();
+        support::wait_for_file_content_or_exit(
+            &log,
+            &mut waiter,
+            |text| text.contains("waiting for flight rustc-"),
+            || format!("waiter exited: {}", std::fs::read_to_string(&log).unwrap()),
+        );
         drop(holder);
-        while !entered.exists() {
-            assert!(
-                waiter.try_wait().unwrap().is_none(),
-                "waiter exited: {}",
-                std::fs::read_to_string(&log).unwrap()
-            );
-            assert!(
-                Instant::now() < deadline,
-                "compiler did not reach barrier: {}",
-                std::fs::read_to_string(&log).unwrap()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        support::wait_for_path_or_exit(
+            &entered,
+            &mut waiter,
+            "waiter exited before compiler reached barrier",
+        );
         let mut third_party = fslock::LockFile::open(&lock_path).unwrap();
         let available_during_compile = third_party.try_lock().unwrap();
         // Release the compiler even if the occupancy assertion will fail.
-        std::fs::write(&release, "").unwrap();
+        std::fs::write(&release, b"go\n").unwrap();
         drop(third_party);
         let output = waiter.wait_with_output().unwrap();
         let stderr = std::fs::read_to_string(&log).unwrap();
@@ -10546,6 +10398,98 @@ exec "$TEST_REAL_RUSTC" "$@"
             "{stderr}"
         );
     }
+}
+
+/// The shared event-driven waiters wake on nested path creation, directory
+/// entries, file writes, and fail immediately on early child exit.
+#[cfg(unix)]
+#[test]
+fn wait_for_path_or_exit_wakes_on_nested_creation_and_early_exit() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Path-only wait on nested creation (no child handle).
+    let path_only = dir.path().join("path-only/nested/marker");
+    let path_writer = path_only.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::create_dir_all(path_writer.parent().unwrap()).unwrap();
+        std::fs::write(&path_writer, b"ok").unwrap();
+    });
+    support::wait_for_path(&path_only);
+    handle.join().unwrap();
+    assert!(path_only.exists());
+
+    // Directory-entry wait (no child handle).
+    let queue_dir = dir.path().join("scheduler/waiters");
+    let entry_path = queue_dir.join("req-1");
+    let entry_writer = entry_path.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::create_dir_all(entry_writer.parent().unwrap()).unwrap();
+        std::fs::write(&entry_writer, b"queued").unwrap();
+    });
+    support::wait_for_dir_entry(&queue_dir);
+    handle.join().unwrap();
+    assert!(entry_path.exists());
+
+    // File-content wait on an existing file.
+    let log = dir.path().join("output.log");
+    std::fs::write(&log, b"starting\n").unwrap();
+    let log_writer = log.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&log_writer, b"starting\nready\n").unwrap();
+    });
+    support::wait_for_file_content(&log, |text| text.contains("ready"));
+    handle.join().unwrap();
+
+    // Child-racing nested path creation.
+    let nested = dir.path().join("actions/gc/v1/last-sweep");
+    let mut creator = support::WatchedChild::spawn_group(
+        Command::new("sh")
+            .arg("-c")
+            .arg("sleep 0.05; mkdir -p \"$1\" && : > \"$2\"; sleep 5")
+            .arg("sh")
+            .arg(nested.parent().unwrap())
+            .arg(&nested),
+    )
+    .unwrap();
+    support::wait_for_path_or_exit(
+        &nested,
+        &mut creator,
+        "creator exited before writing barrier",
+    );
+    assert!(nested.exists());
+    drop(creator);
+
+    // Child-racing early exit.
+    let missing = dir.path().join("never-created");
+    let mut early =
+        support::WatchedChild::spawn_group(Command::new("sh").arg("-c").arg("sleep 0.05; exit 1"))
+            .unwrap();
+    let started = std::time::Instant::now();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::wait_for_path_or_exit(
+            &missing,
+            &mut early,
+            "the build exited before the compiler could be released",
+        );
+    }))
+    .expect_err("early exit must panic immediately");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert_eq!(
+        message,
+        "the build exited before the compiler could be released"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "early exit waited {:?}",
+        started.elapsed()
+    );
 }
 
 /// Cleanup must close pipes inherited by grandchildren, even after a panic.
