@@ -113,7 +113,7 @@ samples; fewer than ten qualifying keys use 0.5. This allows the bound to
 exceed the measured peak even for a key with just one measurement. The key's reported `q` expresses this
 bound as a log ratio to its window maximum.
 
-Waiting requests that use the compiler ledger check it on every poll and
+Waiting requests that use the compiler ledger check it on each admission attempt and
 re-predict their charge when the cached ledger reloads. The parsed ledger and prediction are reused until
 the file changes, for at most one second.
 On Unix, file identity also detects replacements with matching timestamps and sizes. When a request is admitted,
@@ -157,6 +157,41 @@ key, build ID, pressure domain, age, and the charge it was really admitted or
 queued with. Older records show unknown names; abandoned records can remain
 visible until an admission reclaims them.
 
+For repeated admission observation, use the lightweight activity-only projection:
+
+```sh
+mbx stats --scheduler --json --activity
+```
+
+Its version 2 JSON contains only `version` and `scheduler.activity`, using the
+same activity scan as the full report. It does not collect store, target or
+sharing statistics, or read the memory ledger, accuracy observations or decision
+histories. `--activity` requires both `--scheduler` and `--json`; other
+combinations are usage errors. Full statistics keep their version 1 format.
+In `mbx stats --scheduler --json`, each `scheduler.activity` row also includes
+`pid`, `ticket`, `queue_position`, and `live`. A waiter exposes its recorded
+process ID and ticket; the PID is recorded even with `events = false`.
+`queue_position` is its 1-based position in ticket order among live pending
+waiters, not filename order. Abandoned waiters have `live: false` and a null
+position; a lock-probe failure gives `live: null` and a null position. Legacy
+waiters without a recorded PID expose `pid: null`; their ticket is still shown.
+Leases expose all four fields as null rather than reconstructing identity from
+filenames. A waiter rewritten as a lease before being moved out of the queue
+is no longer pending and is omitted from the waiter snapshot.
+
+Publishers take their record's exclusive lifetime lock while the newly created
+file is still empty, then write the record without releasing that lock. Empty
+or incomplete records are not activity rows, so observing a new record cannot
+interfere with its publisher acquiring ownership.
+The snapshot reads and probes each waiter through one read-only file descriptor,
+without waiting, creating, truncating or reclaiming records; lease locks are
+never taken. A successful probe briefly takes a shared lock on an abandoned
+waiter and releases it when the file closes. A waiter whose queue path disappears
+during inspection is omitted: admission or release is not an inspection failure.
+Other inspection failures expose a null live status. The snapshot is not atomic
+with admission or release, and `age_secs` is the opened file's modification age,
+not a cumulative queue duration.
+
 With memory weighting enabled, completed admitted compiles, links, test binaries,
 and nextest tests append estimate-accuracy observations to
 `<cache_dir>/scheduler/observations.jsonl`. The existing `events` setting gates
@@ -190,7 +225,8 @@ waiters with exception reasons or the actual CPU/memory slack bounds (legacy
 scalar checks include their permit size). Events are collected while admission
 is locked, then encoded and appended after the registrar is released. Concurrent
 writers can therefore append events in a different order from their decisions;
-use their timestamps and tickets to follow a request.
+use their timestamps and tickets to follow a request. An admission granted to a
+waiting request by another process names that process in `granted_by`.
 
 A waiter that releases its place empties its waiter file before unlocking it, so
 a scan skips it instead of reporting it as abandoned. An abandoned event therefore
@@ -203,8 +239,8 @@ logging it. Logging errors and rotation can also lose events. In an abandoned
 event, `waited_ms` is the age of the last queue stint, which a gate requeue
 resets; `first_arrival_ms` gives the request's total age, and `mbx stats` uses it
 to list abandoned waits over 15 minutes. With `events =
-false`, admission does no decision-log work; the only remaining cost is emptying
-the waiter file on release.
+false`, admission does no decision-log work. Queue records still retain their
+process ID for activity snapshots and are emptied on release.
 
 Transitions are under 1 KiB; admission records fit within 4 KiB including the
 newline and retain at most 16 overtaken waiters, oldest first. The total and
@@ -255,11 +291,49 @@ requests may use capacity a waiting request cannot use when it next becomes
 able to start, only when both CPU and memory fit the safe slack in every
 shared scope. The memory calculation rounds completion subsets up in 16 MiB
 units and subtracts their maximum rounding error; a calculation that exceeds
-the bounded subset bitset refuses the pass. Within one scope this never delays an older request. When a request
+the bounded subset bitset refuses the pass.
+
+Each axis's slack also counts what the other axis makes complete first. An
+older request short of memory starts only once completions free that
+shortfall. No set of completions frees it with fewer leases than the shortfall
+divided by the largest memory any of them holds, rounded up, and each of those
+leases frees at least the fewest cores any lease holding memory holds. Every
+set of completions that lets the older request start therefore frees at least
+that many cores, so a newer request may use that many of the cores free now
+without delaying it. Memory freed by the completions an older request short of
+cores waits for counts the same way. Both bounds are lower bounds on the room
+every such completion set leaves, so taking the larger of either and the
+single-axis slack keeps the guarantee. A build's ceiling counts cores only and
+gains nothing from memory, and a lease that holds memory but no cores, such as
+a memory-only reservation, makes the bound zero.
+
+Within one scope this never delays an older request. When a request
 waits on its own build or container limit, the existing rule already lets
 other builds or containers start, which can rarely delay the waiting request
 after a pass. Cancelling a waiter or killing its process releases its queue
 position.
+
+Each admission attempt serves the whole queue. Whichever process takes the
+pool's lock admits, in queue order, every waiting request these rules admit,
+not only its own. On macOS and Linux, waiters block on lease-directory changes:
+a release wakes admission scans, and a grant's rename wakes its holder. The
+watch is registered before rechecking admission, so a release cannot be lost
+between the check and the wait. Notifications never decide admission; the
+existing registrar and queue order do. A request therefore waits only for
+capacity, or behind an older request that does not fit yet. Requests
+from another container are left to that container's processes, since each
+container measures its own memory pressure, and a waiter from an older mbx
+keeps admitting only itself.
+
+A jittered one-to-one-and-a-half-second recheck notices memory-pressure changes
+and refreshes normal-priority demand. Periodic waiters share admission passes
+from their own pressure domain for two seconds rather than each rescanning the
+whole queue. A holder that dies without removing its lease is therefore reclaimed
+within three and a half seconds, apart from registrar contention and OS scheduling.
+Lease changes trigger an immediate attempt; if the registrar is busy, the bounded
+recheck still guarantees another attempt. If notifications are unavailable
+or fail, waiters log the failure at debug level and use the same bounded recheck;
+other platforms use that recheck too. No daemon or notification socket is needed.
 
 Cache hits do not need compiler permits. If a process dies, the kernel
 releases its permits. For the weighting and recovery details, see
