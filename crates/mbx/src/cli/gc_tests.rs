@@ -82,7 +82,7 @@ fn an_automatic_sweep_that_is_not_due_leaves_no_report() {
     config.gc.interval = std::time::Duration::from_secs(3600);
     assert!(crate::store::claim_sweep(&config.store_dir(), config.gc.interval).unwrap());
 
-    run_automatic(&config, &RetentionSettings::default()).unwrap();
+    run_automatic(&config, &RetentionSettings::default(), Pace::Foreground).unwrap();
 
     assert!(!config.store_dir().join(SWEEP_REPORT).exists());
 }
@@ -97,7 +97,7 @@ fn an_automatic_sweep_stands_down_while_another_collector_holds_the_store() {
     let mut other = collector_lock(&store).unwrap();
     assert!(other.try_lock().unwrap());
 
-    run_automatic(&config, &RetentionSettings::default()).unwrap();
+    run_automatic(&config, &RetentionSettings::default(), Pace::Foreground).unwrap();
 
     assert!(
         !store.join("gc/v1/last-sweep").exists(),
@@ -512,6 +512,7 @@ fn a_directory_and_one_inside_it_are_on_the_same_disk() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_combined_budget_shares_unoccupied_store_capacity() {
     for automatic in [false, true] {
@@ -525,15 +526,19 @@ fn a_combined_budget_shares_unoccupied_store_capacity() {
             min_free: None,
             ..always_short()
         };
+        // Out of reach, as a size budget takes no view of a present checkout.
         let views = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
-            low_disk_view(
+            let parent = directory.path().join(name);
+            let view = low_disk_view(
                 &config,
-                directory.path(),
-                name,
+                &parent,
+                "checkout",
                 updated_secs,
                 &[("artifact", 64)],
                 false,
-            )
+            );
+            crate::target::unmount(&parent.join("checkout"));
+            view
         });
         let collect = || {
             if automatic {
@@ -990,9 +995,7 @@ fn automatic_collector_subprocess() {
     let Some(root) = std::env::var_os("MBX_TEST_SWEEP_ROOT") else {
         return;
     };
-    let mut config = super::cargo_tests::managed_target_config(Path::new(&root));
-    config.gc.auto = true;
-    config.gc.interval = Duration::from_secs(3600);
+    let config = automatic_config(Path::new(&root));
     if std::env::var_os("MBX_TEST_SWEEP_ABORT").is_some() {
         let store = config.store_dir();
         std::panic::set_hook(Box::new(move |_| {
@@ -1003,13 +1006,29 @@ fn automatic_collector_subprocess() {
             std::process::abort();
         }));
     }
-    run_automatic(&config, &RetentionSettings::default()).unwrap();
+    run_automatic(&config, &RetentionSettings::default(), Pace::Foreground).unwrap();
 }
 
 struct TestCollector(std::process::Child);
 
 impl TestCollector {
     fn start(root: &Path, abort: bool) -> Self {
+        let mut command = Self::command(root);
+        command.env("MBX_TEST_SWEEP_BODY", "1");
+        if abort {
+            command.env("MBX_TEST_SWEEP_ABORT", "1");
+        }
+        Self(command.spawn().unwrap())
+    }
+
+    /// A collector that stops after `phase` and waits there to be killed.
+    fn stopping_after(root: &Path, phase: &str) -> Self {
+        let mut command = Self::command(root);
+        command.env("MBX_TEST_SWEEP_STOP_AFTER", phase);
+        Self(command.spawn().unwrap())
+    }
+
+    fn command(root: &Path) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -1018,21 +1037,23 @@ impl TestCollector {
                 "--nocapture",
             ])
             .env("MBX_TEST_SWEEP_ROOT", root)
-            .env("MBX_TEST_SWEEP_BODY", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        if abort {
-            command.env("MBX_TEST_SWEEP_ABORT", "1");
-        }
-        Self(command.spawn().unwrap())
+        command
     }
 
     /// Wait, at most a minute, for the collector to reach its sweep body.
-    ///
-    /// Bounded so that a collector which deadlocks before the body fails the
-    /// test instead of hanging the suite.
     fn entered(&mut self) {
+        self.said("sweep body entered");
+    }
+
+    /// Wait, at most a minute, for the collector's first line on stderr, and
+    /// check that it is `expected`.
+    ///
+    /// Bounded so that a collector which deadlocks before saying it fails the
+    /// test instead of hanging the suite.
+    fn said(&mut self, expected: &str) {
         use std::io::BufRead as _;
         let stderr = self.0.stderr.take().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1043,8 +1064,8 @@ impl TestCollector {
         });
         let line = receiver
             .recv_timeout(Duration::from_secs(60))
-            .expect("the collector should reach its sweep body");
-        assert_eq!(line.trim(), "sweep body entered");
+            .unwrap_or_else(|_| panic!("the collector should say {expected:?}"));
+        assert_eq!(line.trim(), expected);
     }
 
     /// Wait, at most a minute, for the collector to exit.
@@ -1295,4 +1316,225 @@ fn has_outputs(path: &std::path::Path) -> bool {
         return true;
     }
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// The configuration the test collector sweeps with: automatic, hourly.
+fn automatic_config(root: &Path) -> Config {
+    let mut config = super::cargo_tests::managed_target_config(root);
+    config.gc.auto = true;
+    config.gc.interval = Duration::from_secs(3600);
+    config
+}
+
+/// A flight lock nobody has touched for two hours and that never published
+/// a prediction: the flights phase removes it.
+fn stale_flight(config: &Config) -> PathBuf {
+    let flight = config.cache_dir.join("scheduler/inflight/abandoned");
+    std::fs::create_dir_all(flight.parent().unwrap()).unwrap();
+    std::fs::File::create(&flight)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+    flight
+}
+
+/// A collector killed after a phase leaves that phase done: the next sweep
+/// within the interval starts at the first phase it did not finish, so what
+/// the killed one walked is not walked again. Garbage planted after the kill
+/// shows which phases the second sweep ran.
+#[test]
+fn a_killed_sweep_resumes_after_the_phases_it_finished() {
+    for (stopped, flights_run) in [("targets", true), ("flights", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let store = stale_sweep_store(root.path());
+        let config = automatic_config(root.path());
+        let first = low_disk_view(&config, root.path(), "first", 1, &[("artifact", 64)], true);
+        let mut collector = TestCollector::stopping_after(root.path(), stopped);
+        collector.said(&format!("sweep stopped after {stopped}"));
+        assert!(
+            !first.exists(),
+            "the killed collector finished its targets phase"
+        );
+        collector.0.kill().unwrap();
+        assert!(!collector.wait().success());
+        assert!(
+            store::sweep_is_due(&store, Duration::from_secs(3600)),
+            "a killed collector records no completion"
+        );
+
+        let second = low_disk_view(&config, root.path(), "second", 1, &[("artifact", 64)], true);
+        let flight = stale_flight(&config);
+        run_automatic(&config, &RetentionSettings::default(), Pace::Foreground).unwrap();
+
+        assert!(
+            second.exists(),
+            "stopped after {stopped}: the next sweep walked the targets again"
+        );
+        assert_eq!(
+            !flight.exists(),
+            flights_run,
+            "stopped after {stopped}: the next sweep runs exactly the phases left"
+        );
+        assert!(
+            !store::sweep_is_due(&store, Duration::from_secs(3600)),
+            "the resumed sweep records its completion"
+        );
+        assert!(
+            !store.join("gc/v1/sweep-progress").exists(),
+            "a completed sweep leaves no progress behind"
+        );
+    }
+}
+
+/// What a killed collector finished counts within its own interval only: a
+/// sweep after the interval has passed walks every phase again.
+#[test]
+fn a_sweep_in_a_later_interval_ignores_an_older_sweeps_progress() {
+    let root = tempfile::tempdir().unwrap();
+    stale_sweep_store(root.path());
+    let mut config = automatic_config(root.path());
+    let mut collector = TestCollector::stopping_after(root.path(), "targets");
+    collector.said("sweep stopped after targets");
+    collector.0.kill().unwrap();
+    assert!(!collector.wait().success());
+
+    let gone = low_disk_view(&config, root.path(), "gone", 1, &[("artifact", 64)], true);
+    config.gc.interval = Duration::ZERO;
+    run_automatic(&config, &RetentionSettings::default(), Pace::Foreground).unwrap();
+
+    assert!(!gone.exists(), "a later interval's sweep walks the targets");
+}
+
+/// Progress a sweep cannot read is no progress: the sweep walks every phase.
+#[test]
+fn unreadable_sweep_progress_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let store = stale_sweep_store(root.path());
+    let config = automatic_config(root.path());
+    std::fs::write(store.join("gc/v1/sweep-progress"), b"{\"started\"").unwrap();
+    let gone = low_disk_view(&config, root.path(), "gone", 1, &[("artifact", 64)], true);
+
+    run_automatic(&config, &RetentionSettings::default(), Pace::Foreground).unwrap();
+
+    assert!(!gone.exists(), "the sweep walks the targets");
+    assert!(!store::sweep_is_due(&store, Duration::from_secs(3600)));
+}
+
+/// The detached collector removes a 3,000-file target directory at no more
+/// than 1,000 unlinks a second after the first second's burst, so the sweep
+/// takes at least two seconds where an unpaced removal takes milliseconds.
+#[test]
+fn a_background_sweep_paces_its_unlinks() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = Duration::ZERO;
+    let names = (0..3_000)
+        .map(|index| format!("unit-{index}.o"))
+        .collect::<Vec<_>>();
+    let files = names
+        .iter()
+        .map(|name| (name.as_str(), 0))
+        .collect::<Vec<_>>();
+    // A checkout that is gone loses its target whatever the budgets say.
+    let view = low_disk_view(&config, directory.path(), "gone", 1, &files, true);
+
+    let started = std::time::Instant::now();
+    run_automatic(&config, &RetentionSettings::default(), Pace::Background).unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(!view.exists(), "the gone checkout's target was collected");
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "3,000 unlinks at 1,000 a second after a one-second burst took {elapsed:?}"
+    );
+}
+
+#[test]
+fn only_a_background_sweep_with_room_on_the_disks_is_paced() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+
+    assert!(paced(&config, &RetentionSettings::default(), Pace::Background).is_some());
+    assert!(paced(&config, &RetentionSettings::default(), Pace::Foreground).is_none());
+    assert!(
+        paced(&config, &always_short(), Pace::Background).is_none(),
+        "a short disk gets its space back at full speed"
+    );
+}
+
+/// A budget sweep keeps the target directory of every checkout that is
+/// present, however far over `target.max_size` they are: evicting one only
+/// makes its next build redo the work. On 2026-11-10 one hourly sweep evicted
+/// 34 such views, 107.1 GiB.
+#[test]
+fn a_budget_sweep_keeps_every_present_checkouts_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = Duration::ZERO;
+    let retention = RetentionSettings {
+        target_max_bytes: Some(0),
+        target_max_age: None,
+        min_free: None,
+        ..RetentionSettings::default()
+    };
+    let views = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
+        low_disk_view(
+            &config,
+            directory.path(),
+            name,
+            updated_secs,
+            &[("artifact", 64)],
+            false,
+        )
+    });
+
+    let sweep = sweep_store(&config, &retention);
+
+    assert!(
+        views.iter().all(|view| view.exists()),
+        "present checkouts keep their targets over budget: {:?}",
+        sweep.lines
+    );
+}
+
+/// A disk short of `gc.min_free_size` still takes a present checkout's
+/// target, least recently used first: running out of disk is worse than a
+/// rebuild.
+#[test]
+fn a_short_disk_takes_present_checkouts_targets_oldest_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let [older, newer] = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
+        low_disk_view(
+            &config,
+            directory.path(),
+            name,
+            updated_secs,
+            &[("artifact", 64)],
+            false,
+        )
+    });
+
+    let outcome = crate::target::collect_by(
+        &config.target.root,
+        Some(64),
+        None,
+        None,
+        &Default::default(),
+        crate::target::Urgency::ShortDisk,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(outcome.removed_live_views, 1, "{outcome:?}");
+    assert!(
+        !older.join("artifact").exists(),
+        "the least recently used goes first"
+    );
+    assert!(
+        newer.join("artifact").exists(),
+        "one removal brings the targets within the limit"
+    );
 }
