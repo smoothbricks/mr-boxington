@@ -562,6 +562,24 @@ Coordinate real compilations machine-wide through a permit pool.
 
 Cache hits never take a permit. A compilation that runs the compiler takes one first, so concurrent mbx builds on one machine share one pool. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
+### `scheduler.job_id`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Scope:** only from the environment or the command line
+- **Set with:** `MBX_SCHEDULER_JOB_ID`
+
+Identity of the job this build runs for, set beside `MBX_SCHEDULER_JOB_STARTED_MS`: paired with it, an `interactive` job's asks keep `interactive` until its first admitted ask, then decay to `normal` 120 seconds after that first grant and to `low` 240 seconds after it. Unset or empty, an `interactive` request with `MBX_SCHEDULER_JOB_STARTED_MS` decays from its job's start instead. Only an `interactive` request reads it.
+
+### `scheduler.job_started_ms`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Scope:** only from the environment or the command line
+- **Set with:** `MBX_SCHEDULER_JOB_STARTED_MS`
+
+When the job this build runs for started, in milliseconds since the Unix epoch. Paired with `MBX_SCHEDULER_JOB_ID`, the pair keys the job's first-admission clock; without `MBX_SCHEDULER_JOB_ID`, an `interactive` request that asks 120 seconds after this start is admitted as `normal`, and 240 seconds after it as `low`. Unset or empty, as cowshed sets it for every job that is not interactive, an `interactive` request stays `interactive`. Only an `interactive` request reads it.
+
 ### `scheduler.memory`
 
 - **Type:** `option<string>`
@@ -591,9 +609,10 @@ Works on Linux and macOS. Has no effect when `scheduler.memory` is `"none"`. Thi
 
 Priority of this build's compilations in the machine-wide permit pool.
 
-While a normal-priority build is waiting, a `low` build leaves about a quarter of the pool free for it. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+Waiting requests are admitted band by band: `interactive` (work a person or agent waits on), then `normal` (the land gate), then `low`, each band starting only on room no waiting request of a band above it can use. An `interactive` build decays to `normal` 120 seconds after its job's first admitted ask (with `MBX_SCHEDULER_JOB_ID` and `MBX_SCHEDULER_JOB_STARTED_MS`) or after `MBX_SCHEDULER_JOB_STARTED_MS` alone, and to `low` 240 seconds after it. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
 **Choices:**
+- `interactive`
 - `normal`
 - `low`
 
@@ -789,7 +808,6 @@ A change to a package's features, profile, or dependencies links these again und
 Size budget for managed targets, or `"none"`.
 
 Over budget, mbx collects the targets of checkouts that are out of reach, least recently used first; a checkout that is present keeps its target until the disk is short of `gc.min_free_size`. Use `target.keep` to protect specific checkouts.
-
 ### `target.prune_outdated_dependencies`
 
 - **Type:** `bool`

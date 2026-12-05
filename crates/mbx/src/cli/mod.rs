@@ -32,6 +32,7 @@ mod mascot;
 mod plain_progress;
 mod prefetch;
 mod pretty;
+mod reservations;
 mod reserve;
 mod settings;
 mod setup;
@@ -207,13 +208,35 @@ enum Commands {
     ///
     /// This is for work such as a VM, Docker build, or another compiler that
     /// consumes the same machine resources but does not run through mbx.
-    /// It waits for the requested capacity, runs the command, and releases
-    /// that capacity whenever the command or its mbx parent exits.
+    /// It waits for capacity, runs the command, and releases that capacity
+    /// whenever the command or its mbx parent exits. `--cpus` is a maximum:
+    /// the command starts on as many of those cores as are free, at least one,
+    /// and reads that count from `MBX_RESERVE_CPUS`.
     ///
     /// `--memory` is charged against `scheduler.memory`, so it needs that
     /// setting to be enabled. Specify one or both resource flags, as in
     /// `mbx reserve --memory 6GiB --cpus 4 -- ./run-windows-build-in-vm.sh`.
     Reserve(reserve::ReserveArgs),
+    /// Serve reservations of the scheduler pool on a Unix socket until
+    /// standard input closes.
+    ///
+    /// For a runner that starts many external commands, such as an Nx run's
+    /// tasks: it starts this once instead of one `mbx reserve` per command.
+    /// A client connects and sends newline-delimited JSON:
+    /// `{"type":"reserve","id":1,"cpus":4,"priority":"low"}` (optionally with
+    /// `"memory"` in bytes) is answered `{"type":"granted","id":1,"cpus":K}`
+    /// once the pool admits it, `K` being as many of those cores as were
+    /// free, at least one, or `{"type":"refused","id":1,"error":"..."}`.
+    /// `{"type":"release","id":1}` gives the grant back, or withdraws it while
+    /// it waits. One connection may hold many grants under distinct ids, and
+    /// closing it releases all of them, so a client that dies gives back what
+    /// it held. A line that breaks the protocol is answered
+    /// `{"type":"error","error":"..."}` and closes the connection.
+    ///
+    /// Admission is `mbx reserve`'s: the same pool, priorities and order. mbx
+    /// creates the socket readable only by its user, prints `listening` once
+    /// it accepts connections, and removes the socket when it exits.
+    Reservations(reservations::ReservationsArgs),
     #[usage(external_subcommand)]
     Cargo(Vec<String>),
 }
@@ -258,6 +281,7 @@ fn compiles_nothing(command: &Commands) -> Option<&'static str> {
         // running, so a Rust toolchain has nothing to select here.
         Commands::Exec(_) => Some("exec"),
         Commands::Reserve(_) => Some("reserve"),
+        Commands::Reservations(_) => Some("reservations"),
         Commands::Doctor(_) | Commands::Explain(_) | Commands::Prefetch(_) | Commands::Cargo(_) => {
             None
         }
@@ -364,6 +388,7 @@ pub fn run() -> Result<ExitCode> {
         }
         Commands::Exec(args) => exec::run(&config, &settings, &args),
         Commands::Reserve(args) => reserve::run(&config, args),
+        Commands::Reservations(args) => reservations::run(&config, &args),
         Commands::Cargo(arguments) => {
             let _selection = shim::prepare_explicit_cargo()?;
             cargo::run(&config, &settings, &with_toolchain(toolchain, arguments))
@@ -419,11 +444,26 @@ fn original_reserve_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<St
     };
     let mut rest = &arguments[index + 1..];
     while let Some(first) = rest.first().and_then(|argument| argument.to_str()) {
-        if matches!(first, "--cpus" | "--memory" | "--priority") {
+        if matches!(
+            first,
+            "--cpus"
+                | "--memory"
+                | "--priority"
+                | "--grant-fd"
+                | "--name"
+                | "--job-id"
+                | "--job-started"
+                | "--min"
+        ) {
             rest = rest.get(2..).unwrap_or_default();
         } else if first.starts_with("--cpus=")
             || first.starts_with("--memory=")
             || first.starts_with("--priority=")
+            || first.starts_with("--grant-fd=")
+            || first.starts_with("--name=")
+            || first.starts_with("--job-id=")
+            || first.starts_with("--job-started=")
+            || first.starts_with("--min=")
         {
             rest = &rest[1..];
         } else {

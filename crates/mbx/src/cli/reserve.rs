@@ -2,26 +2,68 @@
 
 use super::cargo::exit_code;
 use crate::config::{Config, SchedulerPriority};
-use crate::scheduler::{Pool, SCHED_DISABLE_ENV};
+use crate::scheduler::grant::Descriptor;
+use crate::scheduler::{Job, Pool, SCHED_DISABLE_ENV};
 use bytesize::ByteSize;
 use eyre::{Result, WrapErr};
 use std::ffi::OsStr;
 use std::process::{Command, ExitCode};
+use std::sync::atomic::AtomicBool;
 
 /// Marks the worker process that holds one reservation's lease.
 const WORKER_ENV: &str = "MBX_RESERVE_WORKER";
 
 #[derive(usage_rs::Args)]
 pub(super) struct ReserveArgs {
-    /// CPU cores to hold while the command runs.
+    /// Most CPU cores to hold while the command runs. The pool may grant
+    /// fewer, at least one, as soon as one is free (or `--min` are); the
+    /// command reads the count it was granted from `MBX_RESERVE_CPUS`.
     #[usage(long, value_name = "N")]
     cpus: Option<u64>,
+    /// Fewest of its `--cpus` the command starts on, at least 1. Until the
+    /// reservation has waited 30 seconds it waits for this many to be free,
+    /// and no later `low` request starts ahead of it, nor, run inside an mbx
+    /// Cargo build, a later compile, link or test of that build. Once it has
+    /// waited 30 seconds it starts on what is free, as one without `--min`
+    /// does.
+    #[usage(long, value_name = "N")]
+    pub(super) min: Option<u64>,
     /// Memory to hold from the configured scheduler budget.
     #[usage(long, value_name = "SIZE")]
     memory: Option<ByteSize>,
-    /// Whether this reservation yields capacity to normal-priority builds.
+    /// Priority in the machine-wide pool: waiting `interactive` work goes
+    /// first, then `normal` (the land gate), then `low`.
     #[usage(long, default = "normal")]
-    priority: SchedulerPriority,
+    pub(super) priority: SchedulerPriority,
+    /// Identity of the job an `interactive` reservation runs for, paired
+    /// with `--job-started` so its asks decay from the job's first admitted
+    /// ask rather than its start.
+    #[usage(long, value_name = "ID")]
+    pub(super) job_id: Option<String>,
+    /// When the job an `interactive` reservation runs for started, in
+    /// milliseconds since the Unix epoch. Paired with `--job-id`, the pair
+    /// keys the job's first-admission clock; without `--job-id`, asked 120
+    /// seconds after it the reservation is admitted as `normal`, and 240
+    /// seconds after it as `low`.
+    #[usage(long, value_name = "MS")]
+    pub(super) job_started: Option<u64>,
+    /// The class this reservation's run time is remembered and predicted by,
+    /// such as `nx:<workspace>:<task>`: within a priority, the pool admits
+    /// the requests predicted shortest first. Without one, the reservation is
+    /// named `mbx reserve` and predicted by the median of the named classes.
+    #[usage(long, value_name = "CLASS")]
+    name: Option<String>,
+    /// Descriptor to announce the reservation on: one byte, `g`, once
+    /// capacity is granted, and `r` once it is released after the command.
+    ///
+    /// mbx closes the descriptor after `r`, and the command never inherits
+    /// it, so a reader sees end of file after `r`, or with no `g` when mbx
+    /// exited before capacity was granted. The command starts only once `g`
+    /// is written. A reservation nested in another is granted at once. For
+    /// this reservation, the descriptor takes the place of an inherited
+    /// `MBX_GRANT_FD`.
+    #[usage(long, value_name = "FD")]
+    grant_fd: Option<i32>,
     /// Command and arguments to run while capacity is reserved.
     #[usage(value_name = "COMMAND", required = true, double_dash = "automatic")]
     pub(super) command: Vec<String>,
@@ -52,17 +94,19 @@ pub(super) fn route(enclosing: Option<&OsStr>, worker: Option<&OsStr>) -> Route 
 }
 
 pub(super) fn run(config: &Config, args: ReserveArgs) -> Result<ExitCode> {
+    // Refused before any capacity is reserved, whichever route runs.
+    let grant = args.grant_fd.map(Descriptor::claim).transpose()?;
     match route(
         std::env::var_os(SCHED_DISABLE_ENV).as_deref(),
         std::env::var_os(WORKER_ENV).as_deref(),
     ) {
-        Route::Spawn => spawn_worker(&args),
-        Route::Reserve => run_direct(config, &args),
-        Route::Enclosed => run_enclosed(config, &args),
+        Route::Spawn => spawn_worker(&args, grant),
+        Route::Reserve => run_direct(config, &args, grant),
+        Route::Enclosed => run_enclosed(config, &args, grant),
     }
 }
 
-fn spawn_worker(args: &ReserveArgs) -> Result<ExitCode> {
+fn spawn_worker(args: &ReserveArgs, grant: Option<Descriptor>) -> Result<ExitCode> {
     let mut worker = Command::new(std::env::current_exe()?);
     worker.arg("reserve");
     if let Some(cpus) = args.cpus {
@@ -71,18 +115,54 @@ fn spawn_worker(args: &ReserveArgs) -> Result<ExitCode> {
     if let Some(memory) = args.memory {
         worker.args(["--memory", &format!("{}B", memory.as_u64())]);
     }
+    if let Some(min) = args.min {
+        worker.args(["--min", &min.to_string()]);
+    }
+    // The worker inherits the descriptor and announces on it.
+    if let Some(fd) = args.grant_fd {
+        worker.args(["--grant-fd", &fd.to_string()]);
+    }
+    if let Some(name) = &args.name {
+        worker.args(["--name", name]);
+    }
+    if let Some(job_id) = &args.job_id {
+        worker.args(["--job-id", job_id]);
+    }
+    if let Some(job_started) = args.job_started {
+        worker.args(["--job-started", &job_started.to_string()]);
+    }
     worker.args(["--priority", args.priority.as_str(), "--"]);
     worker.args(&args.command);
     worker.env(WORKER_ENV, "1");
+    let mut worker = worker.spawn().wrap_err("failed to start reserve worker")?;
+    // Only the worker holds the descriptor now, so its reader sees end of
+    // file once the worker exits.
+    drop(grant);
     Ok(exit_code(
-        worker.status().wrap_err("failed to start reserve worker")?,
+        worker
+            .wait()
+            .wrap_err("failed to wait for reserve worker")?,
     ))
 }
 
-fn run_direct(config: &Config, args: &ReserveArgs) -> Result<ExitCode> {
+fn run_direct(config: &Config, args: &ReserveArgs, grant: Option<Descriptor>) -> Result<ExitCode> {
     let (program, arguments, pool) = reservation(config, args)?;
-    let (permit, admission) =
-        pool.reserve_observed(args.cpus, args.memory.map(|memory| memory.as_u64()))?;
+    // This process waits for its own command's grant, so nothing withdraws it:
+    // it ends granted, or with the process.
+    let Some((mut permit, admission)) = pool.reserve_observed(
+        args.cpus,
+        args.memory.map(|memory| memory.as_u64()),
+        args.min,
+        args.name.as_deref(),
+        Job {
+            id: args.job_id.as_deref(),
+            started_ms: args.job_started,
+        },
+        &AtomicBool::new(false),
+    )?
+    else {
+        unreachable!("nothing withdraws a reservation its own command waits on")
+    };
     // A terminal's ^C or hangup, or a signal sent to the whole process group,
     // reaches this worker as well as the command. The command handles it
     // itself, so the worker only has to outlive it; dying first would release
@@ -94,35 +174,65 @@ fn run_direct(config: &Config, args: &ReserveArgs) -> Result<ExitCode> {
         drop(permit);
         guard.end_by(signal);
     }
-    let mut command = external_command(program, arguments, args.cpus);
-    // A signal during startup reaches the new process too, so it checks for one
-    // itself before exec and refuses to start the command.
-    guard.refuse_start_if_signalled(&mut command);
-    let status = match command.spawn() {
-        Ok(mut child) => child.wait().map_err(eyre::Report::from),
-        Err(error) => match guard.pending() {
-            Some(signal) if error.kind() == std::io::ErrorKind::Interrupted => {
-                drop(permit);
-                guard.end_by(signal);
-            }
-            _ => Err(eyre::Report::from(error)),
-        },
+    if grant.is_none() {
+        // Without --grant-fd, an inherited grant descriptor hears of this hold.
+        permit.announce();
     }
-    .wrap_err_with(|| format!("failed to run {program}"));
+    // The hold on --grant-fd ends, announcing its release, once the command has.
+    let status = match grant.map(Descriptor::granted).transpose() {
+        Err(error) => Err(error),
+        Ok(_hold) => {
+            let mut command =
+                external_command(program, arguments, args.cpus.map(|_| admission.cpus()));
+            // A signal during startup reaches the new process too, so it checks for one
+            // itself before exec and refuses to start the command.
+            guard.refuse_start_if_signalled(&mut command);
+            match command.spawn() {
+                Ok(mut child) => child.wait().map_err(eyre::Report::from),
+                Err(error) => match guard.pending() {
+                    Some(signal) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        drop(permit);
+                        guard.end_by(signal);
+                    }
+                    _ => Err(eyre::Report::from(error)),
+                },
+            }
+            .wrap_err_with(|| format!("failed to run {program}"))
+        }
+    };
     drop(guard);
     drop(permit);
-    pool.observe_reservation(admission, status.as_ref().ok());
+    pool.observe_reservation(args.name.as_deref(), admission, status.as_ref().ok());
     let status = status?;
     Ok(exit_code(status))
 }
 
-fn run_enclosed(config: &Config, args: &ReserveArgs) -> Result<ExitCode> {
+fn run_enclosed(
+    config: &Config,
+    args: &ReserveArgs,
+    grant: Option<Descriptor>,
+) -> Result<ExitCode> {
     let (program, arguments, pool) = reservation(config, args)?;
     // The refusals of a reservation of its own: nesting never turns a
     // malformed request into a silently accepted one.
-    pool.reservation_weight(args.cpus, args.memory.map(|memory| memory.as_u64()))?;
+    pool.reservation_weight(
+        args.cpus,
+        args.memory.map(|memory| memory.as_u64()),
+        args.min,
+    )?;
     log::debug!("an enclosing reservation covers {program}; it runs under that grant");
-    let status = external_command(program, arguments, args.cpus)
+    // That grant covers the command already, so --grant-fd hears of it now,
+    // and of its release once the command has run.
+    let _hold = grant.map(Descriptor::granted).transpose()?;
+    // Its share of the enclosing grant is at most what it asked for.
+    let cpus = args.cpus.map(|cpus| {
+        let enclosing = std::env::var(GRANTED_CPUS_ENV)
+            .or_else(|_| std::env::var("MBX_RESERVED_CPUS"))
+            .ok()
+            .and_then(|count| count.parse::<u64>().ok());
+        enclosing.map_or(cpus, |enclosing| enclosing.min(cpus))
+    });
+    let status = external_command(program, arguments, cpus)
         .status()
         .wrap_err_with(|| format!("failed to run {program}"))?;
     Ok(exit_code(status))
@@ -142,6 +252,10 @@ fn reservation<'a>(
     Ok((program, arguments, pool))
 }
 
+/// The cores a reservation's command was granted, at most its `--cpus`: the
+/// command sizes its own parallelism from it.
+const GRANTED_CPUS_ENV: &str = "MBX_RESERVE_CPUS";
+
 pub(super) fn external_command(program: &str, arguments: &[String], cpus: Option<u64>) -> Command {
     let mut command = Command::new(program);
     command
@@ -158,8 +272,15 @@ pub(super) fn external_command(program: &str, arguments: &[String], cpus: Option
     // workers from the lease. A reservation that holds no cores clears the
     // variable rather than passing on an enclosing reservation's value.
     match cpus.filter(|cpus| *cpus > 0) {
-        Some(cpus) => command.env("MBX_RESERVED_CPUS", cpus.to_string()),
-        None => command.env_remove("MBX_RESERVED_CPUS"),
+        Some(cpus) => {
+            let width = cpus.to_string();
+            command
+                .env(GRANTED_CPUS_ENV, &width)
+                .env("MBX_RESERVED_CPUS", width)
+        }
+        None => command
+            .env_remove(GRANTED_CPUS_ENV)
+            .env_remove("MBX_RESERVED_CPUS"),
     };
     command
 }

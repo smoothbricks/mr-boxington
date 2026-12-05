@@ -38,20 +38,10 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+// Tests must not depend on how much memory the machine running them has free;
+// anything that wants the gate closed injects its own probe.
 fn pool_at(dir: &Path, capacity: u64, bytes_per_permit: u64) -> Pool {
-    let mut pool = Pool::new(
-        dir.to_path_buf(),
-        capacity,
-        bytes_per_permit,
-        SchedulerPriority::Normal,
-    );
-    // Tests must not depend on how much memory the machine running them has
-    // free; anything that wants the gate closed injects its own probe.
-    pool.domain_capacity = capacity;
-    pool.legacy_domain_capacity = capacity;
-    pool.domain_memory_capacity = capacity.saturating_mul(bytes_per_permit);
-    pool.available_memory = || None;
-    pool.pressure = false;
+    let mut pool = Pool::isolated(dir, capacity, bytes_per_permit, SchedulerPriority::Normal);
     // Leases that do not say where they sit count against every gate, which
     // is what the tests that do not care about cgroups expect.
     pool.memory_cgroups = &[];
@@ -228,7 +218,17 @@ fn a_reservation_charges_cpu_and_memory_separately() {
     let directory = tempfile::tempdir().unwrap();
     let pool = pool_at(directory.path(), 4, 1024);
 
-    let reservation = pool.reserve(Some(1), Some(3 * 1024)).unwrap();
+    let reservation = pool
+        .reserve(
+            Some(1),
+            Some(3 * 1024),
+            None,
+            None,
+            Job::default(),
+            &AtomicBool::default(),
+        )
+        .unwrap()
+        .unwrap();
     let cpu_only =
         vector_attempt(&pool, 2, 0).expect("memory reservations leave CPU capacity free");
     assert!(
@@ -245,7 +245,17 @@ fn a_reservation_requires_a_requested_resource() {
     let directory = tempfile::tempdir().unwrap();
     let pool = pool_at(directory.path(), 4, 1024);
 
-    assert!(pool.reserve(None, None).is_err());
+    assert!(
+        pool.reserve(
+            None,
+            None,
+            None,
+            None,
+            Job::default(),
+            &AtomicBool::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -253,26 +263,17 @@ fn a_memory_reservation_needs_a_memory_budget() {
     let directory = tempfile::tempdir().unwrap();
     let pool = pool_at(directory.path(), 4, 0);
 
-    assert!(pool.reserve(None, Some(1024)).is_err());
-}
-
-#[test]
-fn a_waiting_normal_reservation_holds_low_priority_work_back() {
-    let directory = tempfile::tempdir().unwrap();
-    let normal = pool_at(directory.path(), 1, 0);
-    let held = normal.try_admit(1, None).unwrap().expect("first permit");
-    let waiting_dir = directory.path().to_path_buf();
-    let waiter = std::thread::spawn(move || {
-        let pool = pool_at(&waiting_dir, 1, 0);
-        pool.reserve(Some(1), None).unwrap()
-    });
-
-    wait_until(
-        "the normal reservation to announce it is waiting for capacity",
-        || directory.path().join(PRIORITY_WAIT_STAMP).exists(),
+    assert!(
+        pool.reserve(
+            None,
+            Some(1024),
+            None,
+            None,
+            Job::default(),
+            &AtomicBool::default()
+        )
+        .is_err()
     );
-    drop(held);
-    drop(waiter.join().unwrap());
 }
 
 #[test]
@@ -303,7 +304,17 @@ fn blocked_reservations_sleep_and_wake_in_fifo_order() {
             };
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let pool = pool_at(&dir, 1, 0);
-            let permit = pool.reserve(Some(1), None).unwrap();
+            let permit = pool
+                .reserve(
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Job::default(),
+                    &AtomicBool::default(),
+                )
+                .unwrap()
+                .unwrap();
             admitted.send((index, permit)).unwrap();
         }));
         wait_until("the next FIFO reservation to enqueue", || {
@@ -351,7 +362,19 @@ fn a_waiting_reservation_recovers_a_silently_unlocked_lease() {
     let (admitted, admission) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         admitted
-            .send(pool_at(&dir, 1, 0).reserve(Some(1), None).unwrap())
+            .send(
+                pool_at(&dir, 1, 0)
+                    .reserve(
+                        Some(1),
+                        None,
+                        None,
+                        None,
+                        Job::default(),
+                        &AtomicBool::default(),
+                    )
+                    .unwrap()
+                    .unwrap(),
+            )
             .unwrap();
     });
     wait_until("the reservation to enqueue", || {
@@ -380,7 +403,7 @@ fn a_foreign_domain_pass_cannot_defer_periodic_recovery() {
         cpu: 1,
         memory_bytes: 0,
     };
-    let mut state = AdmissionState::new((local.clock)(), local.events);
+    let mut state = AdmissionState::new((local.clock)(), Shape::Rigid);
     assert!(
         local
             .try_admit_state(resources, 1, None, &mut state, None)
@@ -453,6 +476,8 @@ fn a_dead_holders_lease_is_reclaimed() {
             cgroups: None,
             written: None,
             bytes_per_permit: 0,
+            job_id: None,
+            job_started_ms: None,
         })
         .unwrap(),
     )
@@ -479,40 +504,6 @@ fn a_demand_heavier_than_the_pool_runs_alone_rather_than_never() {
 }
 
 #[test]
-fn low_priority_leaves_the_reserve_even_on_an_idle_pool() {
-    let directory = tempfile::tempdir().unwrap();
-    let low = low_pool_at(directory.path(), 4);
-    std::fs::write(directory.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-
-    // An idle pool is the ordinary state between two compilations, so it is
-    // no licence to stop yielding: three of the four permits are what a
-    // low-priority build may take while somebody is waiting.
-    let admitted = low.try_admit(3, None).unwrap();
-    assert!(admitted.is_some(), "what fits beside the reserve is taken");
-    let leases = std::fs::read_dir(directory.path().join(LEASES_DIR))
-        .unwrap()
-        .count();
-    assert_eq!(leases, 1);
-    drop(admitted);
-}
-
-#[test]
-fn a_weight_the_reserve_would_never_admit_still_runs_alone() {
-    let directory = tempfile::tempdir().unwrap();
-    let low = low_pool_at(directory.path(), 4);
-    std::fs::write(directory.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-
-    // Four permits out of four never fits beside a reserve of one, and a
-    // weight is already clamped to the capacity, so refusing here would not
-    // be yielding -- it would be a compilation that never runs at all for as
-    // long as anybody keeps waiting. It goes alone instead.
-    assert!(
-        low.try_admit(4, None).unwrap().is_some(),
-        "a demand the reserve excludes outright runs by itself"
-    );
-}
-
-#[test]
 fn a_predicted_heavy_compile_does_not_wait_out_the_gate_on_an_idle_machine() {
     let directory = tempfile::tempdir().unwrap();
     let bytes_per_permit = 1024;
@@ -534,29 +525,6 @@ fn a_predicted_heavy_compile_does_not_wait_out_the_gate_on_an_idle_machine() {
         pool.try_admit(weight, predicted).unwrap().is_some(),
         "an idle machine admits it rather than waiting out the gate deadline"
     );
-}
-
-#[test]
-fn the_reserve_never_swallows_the_whole_pool() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-
-    // A quarter of one permit rounds up to one, which would leave a
-    // single-permit machine reserving everything -- and then the only way a
-    // low-priority build could ever run would be the oversized-demand escape,
-    // which hands it the whole machine at once. Yielding must not invert.
-    for capacity in 1..=8 {
-        let low = low_pool_at(directory.path(), capacity);
-        assert!(
-            yielded(low.budget(), true).cpu > 0,
-            "capacity {capacity} reserved all of itself"
-        );
-        let permit = low.try_admit(1, None).unwrap();
-        assert!(
-            permit.is_some(),
-            "low priority makes progress at capacity {capacity}"
-        );
-    }
 }
 
 #[test]
@@ -593,22 +561,30 @@ fn the_memory_gate_defers_predicted_heavy_work() {
 }
 
 #[test]
-fn low_priority_leaves_the_reserve_while_a_normal_build_waits() {
+fn a_waiting_normal_request_starts_before_an_older_low_one() {
     let directory = tempfile::tempdir().unwrap();
-    let normal = pool_at(directory.path(), 4, 0);
-    let low = low_pool_at(directory.path(), 4);
-
-    let held = normal.try_admit(2, None).unwrap().expect("two permits");
-    std::fs::write(directory.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-
-    // capacity 4 minus a reserve of 1: the two held plus one more would fit,
-    // but low priority must leave the reserve for whoever stamped.
-    assert!(low.try_admit(2, None).unwrap().is_none());
-    let admitted = low.try_admit(1, None).unwrap();
-    assert!(admitted.is_some(), "low priority still uses spare capacity");
-    // The normal build takes the reserved permit low priority left alone.
-    assert!(normal.try_admit(1, None).unwrap().is_some());
-    drop(held);
+    let normal = pool_at(directory.path(), 2, 0);
+    let low = low_pool_at(directory.path(), 2);
+    let first = normal.try_admit(1, None).unwrap().unwrap();
+    let second = normal.try_admit(1, None).unwrap().unwrap();
+    let mut older = None;
+    assert!(low.try_admit_queued(1, None, &mut older).unwrap().is_none());
+    let mut newer = None;
+    assert!(
+        normal
+            .try_admit_queued(1, None, &mut newer)
+            .unwrap()
+            .is_none()
+    );
+    drop(first);
+    // The low request's own pass grants the freed core to the normal one.
+    assert!(low.try_admit_queued(1, None, &mut older).unwrap().is_none());
+    let admitted = normal
+        .try_admit_queued(1, None, &mut newer)
+        .unwrap()
+        .unwrap();
+    drop(second);
+    assert!(low.try_admit_queued(1, None, &mut older).unwrap().is_some());
     drop(admitted);
 }
 
@@ -809,7 +785,7 @@ fn a_cold_test_binary_starts_beside_a_live_compilation() {
     let held = pool.try_admit(1, None).unwrap().unwrap();
     let demand = Demand::test("cold-suite", Some(18));
     let plan = pool.demand_vector(&demand);
-    let mut state = AdmissionState::new((pool.clock)(), pool.events);
+    let mut state = AdmissionState::new((pool.clock)(), Shape::Rigid);
     let admitted = pool
         .try_admit_state(
             plan.resources,
@@ -1148,6 +1124,217 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
     drop(held);
 }
 
+/// Set in the child that holds a flight until it is killed, to its pool dir.
+const HOLD_FLIGHT_ENV: &str = "MBX_TEST_HOLD_FLIGHT";
+
+#[test]
+fn a_flight_whose_holder_was_killed_before_publishing_is_reclaimed() {
+    use std::io::BufRead as _;
+    if let Some(scheduler) = std::env::var_os(HOLD_FLIGHT_ENV) {
+        let _flight = flight_at(Path::new(&scheduler), "rustc", "killed").unwrap();
+        // On stderr, which the harness leaves alone.
+        eprintln!("joined");
+        // Held until the parent kills this process.
+        let _ = std::io::stdin().read_line(&mut String::new());
+        return;
+    }
+
+    let cache = tempfile::tempdir().unwrap();
+    let scheduler = cache.path().join(SCHEDULER_DIR);
+    let inflight = scheduler.join(INFLIGHT_DIR);
+    let lock = inflight.join("rustc-killed");
+    let attempt = inflight.join("rustc-killed.attempt");
+    // A compiler joins its flight from its own process and is killed before
+    // it publishes a prediction: what an OOM kill or a cancelled CI job
+    // leaves.
+    let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "scheduler::tests::a_flight_whose_holder_was_killed_before_publishing_is_reclaimed",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(HOLD_FLIGHT_ENV, &scheduler)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = std::io::BufReader::new(holder.stderr.take().unwrap());
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.is_ok_and(|line| line == "joined")),
+        "the holder never joined its flight"
+    );
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(lock.exists() && attempt.exists());
+    assert!(!inflight.join("rustc-killed.prediction").exists());
+
+    // Within the hour its holder may still be compiling after releasing the
+    // lock, so the sweep leaves it.
+    prune_flights(cache.path());
+    assert!(lock.exists(), "a fresh unpublished flight stays");
+
+    let past_the_hour = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    backdate(&lock, past_the_hour);
+    backdate(&attempt, past_the_hour);
+    prune_flights(cache.path());
+    assert!(
+        !lock.exists(),
+        "an unheld flight that never published holds nothing worth keeping"
+    );
+    assert!(!attempt.exists());
+}
+
+/// A background collector removes 200 unused flights, 600 files, at no more
+/// than 200 unlinks a second after the first second's burst, so the sweep
+/// takes at least two seconds where the collector's own pace takes a few
+/// milliseconds.
+#[test]
+fn a_paced_flight_sweep_keeps_to_two_hundred_unlinks_a_second() {
+    let cache = tempfile::tempdir().unwrap();
+    let inflight = cache.path().join(SCHEDULER_DIR).join(INFLIGHT_DIR);
+    std::fs::create_dir_all(&inflight).unwrap();
+    let unused = std::time::SystemTime::now() - FLIGHT_MAX_AGE - Duration::from_secs(60);
+    for index in 0..200 {
+        let lock = inflight.join(format!("rustc-{index}"));
+        for path in [record_path(&lock), attempt_path(&lock), lock] {
+            std::fs::write(&path, b"").unwrap();
+            backdate(&path, unused);
+        }
+    }
+
+    let started = Instant::now();
+    let _paced = crate::store::unlink_pace::pace();
+    prune_flights(cache.path());
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        std::fs::read_dir(&inflight).unwrap().count(),
+        0,
+        "every unused flight went"
+    );
+    // The 600th unlink is due 2.995 s after the pace was armed and goes a
+    // second early, inside the burst: at 1.995 s.
+    assert!(
+        elapsed >= Duration::from_millis(1_990),
+        "600 unlinks at 200 a second after a one-second burst took {elapsed:?}"
+    );
+}
+
+/// A flight's lock, prediction and attempt, each last changed that long ago;
+/// `None` leaves the file out.
+fn flight_files(cache: &Path, name: &str, ages: [Option<Duration>; 3]) -> [PathBuf; 3] {
+    let inflight = cache.join(SCHEDULER_DIR).join(INFLIGHT_DIR);
+    std::fs::create_dir_all(&inflight).unwrap();
+    let lock = inflight.join(name);
+    let files = [lock.clone(), record_path(&lock), attempt_path(&lock)];
+    for (path, age) in files.iter().zip(ages) {
+        if let Some(age) = age {
+            std::fs::write(path, b"").unwrap();
+            backdate(path, std::time::SystemTime::now() - age);
+        }
+    }
+    files
+}
+
+/// The flight files `sweep` looked up.
+fn flight_lookups(sweep: impl FnOnce()) -> std::collections::BTreeSet<PathBuf> {
+    FLIGHT_LOOKUPS.with(|lookups| lookups.borrow_mut().clear());
+    sweep();
+    FLIGHT_LOOKUPS.with(|lookups| std::mem::take(&mut *lookups.borrow_mut()))
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[test]
+fn the_sweep_keeps_a_flight_used_within_the_hour_by_its_lock_alone() {
+    let cache = tempfile::tempdir().unwrap();
+    let flights = (0..50)
+        .map(|index| flight_files(cache.path(), &format!("rustc-{index}"), [Some(MINUTE); 3]))
+        .collect::<Vec<_>>();
+
+    let looked_up = flight_lookups(|| prune_flights(cache.path()));
+
+    let locks = flights.iter().map(|[lock, ..]| lock.clone()).collect();
+    assert_eq!(looked_up, locks, "one lookup decides a flight in use");
+    assert!(flights.iter().flatten().all(|file| file.exists()));
+}
+
+#[test]
+fn the_sweep_keeps_a_published_flight_idle_for_days_by_its_lock_and_prediction() {
+    let cache = tempfile::tempdir().unwrap();
+    let day = Some(Duration::from_secs(24 * 60 * 60));
+    let files = flight_files(cache.path(), "rustc-idle", [day; 3]);
+
+    let looked_up = flight_lookups(|| prune_flights(cache.path()));
+
+    assert_eq!(looked_up, files[..2].iter().cloned().collect());
+    assert!(files.iter().all(|file| file.exists()));
+}
+
+#[test]
+fn the_sweep_takes_a_flight_only_past_its_limit() {
+    let week = FLIGHT_MAX_AGE;
+    let hour = UNPUBLISHED_FLIGHT_MAX_AGE;
+    let within = |limit: Duration| Some(limit - MINUTE);
+    let past = |limit: Duration| Some(limit + MINUTE);
+    // The lock, the prediction and the attempt; whether the flight stays.
+    let cases = [
+        ([within(week), within(week), within(week)], true),
+        ([past(week), past(week), past(week)], false),
+        ([past(week), within(week), past(week)], true),
+        ([past(week), past(week), within(week)], true),
+        ([past(week), past(week), None], false),
+        ([within(hour), None, within(hour)], true),
+        ([past(hour), None, past(hour)], false),
+        ([past(hour), None, within(hour)], true),
+        ([within(hour), None, None], true),
+        ([past(hour), None, None], false),
+        // Left by an interrupted sweep, with no lock.
+        ([None, past(week), past(week)], false),
+        ([None, within(week), within(week)], true),
+        ([None, past(hour), past(hour)], true),
+    ];
+    for (ages, stays) in cases {
+        let cache = tempfile::tempdir().unwrap();
+        let files = flight_files(cache.path(), "rustc-flight", ages);
+        prune_flights(cache.path());
+        for (file, age) in files.iter().zip(ages) {
+            assert_eq!(file.exists(), stays && age.is_some(), "{ages:?} {file:?}");
+        }
+    }
+}
+
+#[test]
+fn a_flight_used_while_the_sweep_takes_its_lock_stays() {
+    let stale = Some(FLIGHT_MAX_AGE + MINUTE);
+    let idle = Some(UNPUBLISHED_FLIGHT_MAX_AGE + MINUTE);
+    // What the sweep listed, and the sidecar a compilation that released the
+    // lock early then writes: its prediction, or its next attempt.
+    let cases = [
+        ([stale, stale, stale], 1),
+        ([stale, stale, stale], 2),
+        ([idle, None, idle], 1),
+        ([idle, None, idle], 2),
+        ([idle, None, None], 1),
+    ];
+    for (ages, written) in cases {
+        let cache = tempfile::tempdir().unwrap();
+        let files = flight_files(cache.path(), "rustc-raced", ages);
+        prune_flights_with(cache.path(), |lock| {
+            assert_eq!(lock, files[0]);
+            std::fs::write(&files[written], b"fresh").unwrap();
+        });
+        assert!(files[0].exists(), "{ages:?}: the flight was just used");
+        assert_eq!(std::fs::read(&files[written]).unwrap(), b"fresh");
+        for (file, age) in files.iter().zip(ages) {
+            assert!(file.exists() || age.is_none(), "{ages:?} {file:?}");
+        }
+    }
+}
+
 #[test]
 fn an_oversized_payload_is_not_left_behind() {
     let directory = tempfile::tempdir().unwrap();
@@ -1173,6 +1360,7 @@ fn session_environment_states_off_explicitly() {
     config.scheduler.cpus = 8;
     config.scheduler.reserve_cpus = 2;
     config.scheduler.memory_bytes = Some(8000);
+    config.scheduler.job_id = Some("job-99".into());
     let environment = session_environment_with_jobs(&config, None);
     let value = |name: &str| {
         environment
@@ -1192,6 +1380,7 @@ fn session_environment_states_off_explicitly() {
     assert_eq!(value(SCHED_SLOT_BYTES_ENV), (8000 / local).to_string());
     assert_eq!(value(SCHED_MEMORY_DEFAULT_ENV), "0");
     assert_eq!(value(SCHED_PRIORITY_ENV), "normal");
+    assert_eq!(value(SCHED_JOB_ID_ENV), "job-99");
     assert!(!value(SCHED_BUILD_ID_ENV).is_empty());
     assert_eq!(value(SCHED_BUILD_SLOTS_ENV), local.to_string());
 
@@ -1560,7 +1749,6 @@ fn an_oversized_idle_grant_spaces_the_next_pools_admission() {
     low.pressure = true;
     low.priority = SchedulerPriority::Low;
     low.clock = || 7_000;
-    std::fs::write(directory.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
     // Establish a recovered state without granting a compilation in the ramp.
     let state = crate::pressure::domain_state(directory.path(), low.pressure_domain);
     crate::pressure::sample(&state, 1_000, || crate::pressure::Reading {
@@ -2002,7 +2190,7 @@ fn nextest_history_pruning_removes_old_regular_files() {
     std::fs::write(&stale, b"old\n").unwrap();
     std::fs::write(&legacy, b"old\n").unwrap();
     std::fs::write(&recent, b"new\n").unwrap();
-    let old = SystemTime::now() - FLIGHT_MAX_AGE - Duration::from_secs(1);
+    let old = SystemTime::now() - TEST_HISTORY_MAX_AGE - Duration::from_secs(1);
     backdate(&stale, old);
     backdate(&legacy, old);
 
@@ -2039,7 +2227,7 @@ fn planning_keeps_history_a_stable_suite_still_uses_from_looking_unused() {
             .elapsed()
             .unwrap_or_default()
     };
-    let old = SystemTime::now() - FLIGHT_MAX_AGE + Duration::from_secs(60);
+    let old = SystemTime::now() - TEST_HISTORY_MAX_AGE + Duration::from_secs(60);
     backdate(&path, old);
 
     pool.plan(&Demand::nextest("bin", "case"));
@@ -2086,11 +2274,14 @@ fn a_test_that_raises_nothing_records_without_the_history_lock() {
 }
 
 // Regression: S40's eight-permit analysis compile waited over an hour while
-// newer small compiles repeatedly refilled the shared pool.
+// newer small compiles repeatedly refilled the shared pool. They may pass it
+// until it has waited the aging bound; from then on none starts before it.
 #[test]
 fn a_heavy_waiter_drains_the_pool_before_new_small_compilations() {
+    static CLOCK: AtomicU64 = AtomicU64::new(1_000);
     let directory = tempfile::tempdir().unwrap();
-    let pool = pool_at(directory.path(), 4, 0);
+    let mut pool = pool_at(directory.path(), 4, 0);
+    pool.clock = || CLOCK.load(Ordering::SeqCst);
     let first = pool.try_admit(2, None).unwrap().unwrap();
     let second = pool.try_admit(1, None).unwrap().unwrap();
     let mut heavy = None;
@@ -2099,6 +2290,8 @@ fn a_heavy_waiter_drains_the_pool_before_new_small_compilations() {
             .unwrap()
             .is_none()
     );
+    assert!(pool.try_admit(1, None).unwrap().is_some());
+    CLOCK.fetch_add(AGING_MS, Ordering::SeqCst);
     for _ in 0..10 {
         assert!(pool.try_admit(1, None).unwrap().is_none());
     }
@@ -2118,8 +2311,10 @@ fn a_heavy_waiter_drains_the_pool_before_new_small_compilations() {
 
 #[test]
 fn cancelled_and_crashed_waiters_release_their_queue_positions() {
+    static CLOCK: AtomicU64 = AtomicU64::new(1_000);
     let directory = tempfile::tempdir().unwrap();
-    let pool = pool_at(directory.path(), 4, 0);
+    let mut pool = pool_at(directory.path(), 4, 0);
+    pool.clock = || CLOCK.load(Ordering::SeqCst);
     let held = pool.try_admit(3, None).unwrap().unwrap();
     let mut queued = None;
     assert!(
@@ -2127,9 +2322,9 @@ fn cancelled_and_crashed_waiters_release_their_queue_positions() {
             .unwrap()
             .is_none()
     );
-    // The only live lease returns three permits; the head needs two, so
-    // using the remaining one cannot delay it.
-    assert!(pool.try_admit(1, None).unwrap().is_some());
+    // Aged, the head holds back the core it cannot start on yet.
+    CLOCK.fetch_add(AGING_MS, Ordering::SeqCst);
+    assert!(pool.try_admit(1, None).unwrap().is_none());
     drop(queued.take());
     assert!(
         scan_waiters(&directory.path().join(WAITERS_DIR))
@@ -2137,13 +2332,12 @@ fn cancelled_and_crashed_waiters_release_their_queue_positions() {
             .is_empty()
     );
     assert!(pool.try_admit(1, None).unwrap().is_some());
-    // A full-pool waiter has zero slack, preserving the crash-recovery
-    // assertion that removing its queue position lets a small request pass.
     assert!(
         pool.try_admit_queued(4, None, &mut queued)
             .unwrap()
             .is_none()
     );
+    CLOCK.fetch_add(AGING_MS, Ordering::SeqCst);
     assert!(pool.try_admit(1, None).unwrap().is_none());
     // Leave the file behind with its lock released, as after process death.
     let mut crashed = queued.take().unwrap();
@@ -2154,22 +2348,29 @@ fn cancelled_and_crashed_waiters_release_their_queue_positions() {
 
 #[test]
 fn container_limits_cover_separate_builds_without_blocking_other_containers() {
+    static CLOCK: AtomicU64 = AtomicU64::new(1_000);
     let directory = tempfile::tempdir().unwrap();
     let mut a = pool_at(directory.path(), 8, 0);
     a.pressure_domain = "container-a";
     a.domain_capacity = 3;
     a.build = Some(("build-a1".into(), 8));
+    a.clock = || CLOCK.load(Ordering::SeqCst);
     let mut a2 = pool_at(directory.path(), 8, 0);
     a2.pressure_domain = "container-a";
     a2.domain_capacity = 3;
     a2.build = Some(("build-a2".into(), 8));
+    a2.clock = || CLOCK.load(Ordering::SeqCst);
     let mut b = pool_at(directory.path(), 8, 0);
     b.pressure_domain = "container-b";
     b.domain_capacity = 3;
+    b.clock = || CLOCK.load(Ordering::SeqCst);
     let held = a.try_admit(2, None).unwrap().unwrap();
     let mut queued = None;
     assert!(a2.try_admit_queued(3, None, &mut queued).unwrap().is_none());
-    // Do not refill a's last slot; let its oldest request run. b can progress.
+    // Until a2's request has waited the aging bound, a's last slot is a's.
+    assert!(a.try_admit(1, None).unwrap().is_some());
+    // Then nothing else of container a takes it, while b can progress.
+    CLOCK.fetch_add(AGING_MS, Ordering::SeqCst);
     assert!(a.try_admit(1, None).unwrap().is_none());
     let other = b.try_admit(3, None).unwrap().unwrap();
     assert!(b.try_admit(1, None).unwrap().is_none());
@@ -2180,13 +2381,20 @@ fn container_limits_cover_separate_builds_without_blocking_other_containers() {
 
 #[test]
 fn a_build_ceiling_does_not_reserve_the_host_for_that_build() {
+    static CLOCK: AtomicU64 = AtomicU64::new(1_000);
     let directory = tempfile::tempdir().unwrap();
     let mut a = pool_at(directory.path(), 8, 0);
     a.build = Some(("a".into(), 3));
-    let b = pool_at(directory.path(), 8, 0);
+    a.clock = || CLOCK.load(Ordering::SeqCst);
+    let mut b = pool_at(directory.path(), 8, 0);
+    b.clock = || CLOCK.load(Ordering::SeqCst);
     let held = a.try_admit(2, None).unwrap().unwrap();
     let mut queued = None;
     assert!(a.try_admit_queued(3, None, &mut queued).unwrap().is_none());
+    assert!(a.try_admit(1, None).unwrap().is_some());
+    // Aged, the request short of its build's ceiling holds back that build
+    // alone.
+    CLOCK.fetch_add(AGING_MS, Ordering::SeqCst);
     assert!(a.try_admit(1, None).unwrap().is_none());
     assert!(b.try_admit(3, None).unwrap().is_some());
     drop(held);
@@ -2234,11 +2442,14 @@ fn a_budget_change_preserves_the_memory_and_cpu_charges_of_live_leases() {
 
 #[test]
 fn queued_domain_limits_use_the_waiters_original_byte_budget() {
+    static CLOCK: AtomicU64 = AtomicU64::new(1_000);
     let directory = tempfile::tempdir().unwrap();
     let mut old = pool_at(directory.path(), 4, 1024);
     old.pressure_domain = "a";
+    old.clock = || CLOCK.load(Ordering::SeqCst);
     let mut new = pool_at(directory.path(), 16, 4096);
     new.pressure_domain = "a";
+    new.clock = || CLOCK.load(Ordering::SeqCst);
     let held = new.try_admit(1, None).unwrap().unwrap();
     let mut queued = None;
     assert!(
@@ -2246,10 +2457,18 @@ fn queued_domain_limits_use_the_waiters_original_byte_budget() {
             .unwrap()
             .is_none()
     );
-    assert!(new.try_admit(1, None).unwrap().is_none());
-    // The old request is waiting for container a, not for the host pool.
-    new.pressure_domain = "b";
+    // Another process's pass judges the queued request by the byte budget it
+    // was published with, which the held lease fills, and leaves it queued.
     assert!(new.try_admit(1, None).unwrap().is_some());
+    assert_eq!(
+        scan_waiters(&directory.path().join(WAITERS_DIR))
+            .unwrap()
+            .len(),
+        1
+    );
+    // Aged, it holds back what it is short of.
+    CLOCK.fetch_add(AGING_MS, Ordering::SeqCst);
+    assert!(new.try_admit(1, None).unwrap().is_none());
     drop(held);
     assert!(
         old.try_admit_queued(2, None, &mut queued)
@@ -2738,6 +2957,11 @@ fn scheduler_stats_rank_live_waiters_by_ticket_and_exclude_grants() {
             1,
             None,
             0,
+            Shape::Rigid,
+            None,
+            None,
+            None,
+            None,
             ticket,
         );
         record.pid = Some(pid);
@@ -2762,6 +2986,11 @@ fn scheduler_stats_rank_live_waiters_by_ticket_and_exclude_grants() {
         1,
         None,
         0,
+        Shape::Rigid,
+        None,
+        None,
+        None,
+        None,
         5,
     );
     abandoned.name = Some("abandoned".into());
@@ -2977,7 +3206,9 @@ fn scheduler_stats_activity_only_excludes_history_and_full_report_fields() {
     );
     assert_eq!(json.as_object().unwrap().len(), 2);
     assert_eq!(json["version"], 2);
-    assert_eq!(json["scheduler"].as_object().unwrap().len(), 1);
+    let scheduler_keys: Vec<_> = json["scheduler"].as_object().unwrap().keys().collect();
+    assert_eq!(scheduler_keys, ["activity", "first_admitted"]);
+    assert_eq!(json["scheduler"]["first_admitted"], serde_json::json!([]));
     let activity = json["scheduler"]["activity"].as_array().unwrap();
     assert_eq!(activity.len(), 2);
     let waiter = activity.iter().find(|row| row["kind"] == "waiter").unwrap();
@@ -2998,6 +3229,115 @@ fn scheduler_stats_activity_only_excludes_history_and_full_report_fields() {
     );
     drop(queued);
     drop(held);
+}
+
+#[test]
+fn scheduler_stats_publish_first_admitted_without_modifying_records() {
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    const GRANTED_START: u64 = 1_000_000;
+    const GRANT_MS: u64 = 1_050_000;
+    const QUEUED_START: u64 = 1_010_000;
+    const QUEUED_ASK_MS: u64 = 1_060_000;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = Config::for_test(directory.path());
+    let scheduler_dir = config.cache_dir.join(SCHEDULER_DIR);
+    let record_path = scheduler_dir.join(FIRST_ADMITTED_FILE);
+
+    let full_empty = serde_json::to_value(scheduler_report(&config)).unwrap();
+    let activity_empty = serde_json::to_value(scheduler_activity_report(&config)).unwrap();
+    assert_eq!(full_empty["first_admitted"], serde_json::json!([]));
+    assert_eq!(
+        activity_empty["scheduler"]["first_admitted"],
+        serde_json::json!([])
+    );
+
+    let mut granted_pool = pool_at(&scheduler_dir, 1, 0);
+    granted_pool.priority = SchedulerPriority::Interactive;
+    granted_pool.job_id = Some("job-granted".into());
+    granted_pool.job_started_ms = Some(GRANTED_START);
+    granted_pool.clock = || CLOCK.load(Ordering::SeqCst);
+
+    CLOCK.store(GRANT_MS, Ordering::SeqCst);
+    let held = granted_pool
+        .try_admit_named(
+            Resources {
+                cpu: 1,
+                memory_bytes: 0,
+            },
+            1,
+            None,
+            &mut None,
+            Some(&Demand::new("granted-crate", false)),
+        )
+        .unwrap()
+        .expect("interactive job is granted");
+
+    let mut queued_pool = pool_at(&scheduler_dir, 1, 0);
+    queued_pool.priority = SchedulerPriority::Interactive;
+    queued_pool.job_id = Some("job-never-granted".into());
+    queued_pool.job_started_ms = Some(QUEUED_START);
+    queued_pool.clock = || CLOCK.load(Ordering::SeqCst);
+
+    CLOCK.store(QUEUED_ASK_MS, Ordering::SeqCst);
+    let mut queued = None;
+    assert!(
+        queued_pool
+            .try_admit_named(
+                Resources {
+                    cpu: 1,
+                    memory_bytes: 0,
+                },
+                1,
+                None,
+                &mut queued,
+                Some(&Demand::new("queued-crate", false)),
+            )
+            .unwrap()
+            .is_none(),
+        "second interactive job queues without a grant"
+    );
+
+    let before_bytes = std::fs::read(&record_path).unwrap();
+    let expected = serde_json::json!([{
+        "job_id": "job-granted",
+        "job_started_ms": GRANTED_START,
+        "first_admitted_ms": GRANT_MS,
+    }]);
+
+    let full = serde_json::to_value(scheduler_report(&config)).unwrap();
+    let activity = serde_json::to_value(scheduler_activity_report(&config)).unwrap();
+    assert_eq!(full["first_admitted"], expected);
+    assert_eq!(activity["scheduler"]["first_admitted"], expected);
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        before_bytes,
+        "stats read must leave first_admitted.json byte-identical"
+    );
+
+    // Dropping the live lease and waiter makes the entry stale; stats still must not prune it.
+    drop(queued);
+    drop(held);
+    let full_stale = serde_json::to_value(scheduler_report(&config)).unwrap();
+    let activity_stale = serde_json::to_value(scheduler_activity_report(&config)).unwrap();
+    assert_eq!(full_stale["first_admitted"], expected);
+    assert_eq!(activity_stale["scheduler"]["first_admitted"], expected);
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        before_bytes,
+        "stats read must not prune stale first_admitted.json records"
+    );
+
+    let corrupt = b"not json";
+    std::fs::write(&record_path, corrupt).unwrap();
+    let full_corrupt = serde_json::to_value(scheduler_report(&config)).unwrap();
+    let activity_corrupt = serde_json::to_value(scheduler_activity_report(&config)).unwrap();
+    assert_eq!(full_corrupt["first_admitted"], serde_json::json!([]));
+    assert_eq!(
+        activity_corrupt["scheduler"]["first_admitted"],
+        serde_json::json!([])
+    );
+    assert_eq!(std::fs::read(&record_path).unwrap(), corrupt);
 }
 
 #[test]
@@ -3181,42 +3521,6 @@ fn scheduler_stats_compile_charges_match_admission_predictions() {
 }
 
 #[test]
-fn idle_capacity_slack_uses_every_possible_completion_subset() {
-    assert!(can_pass_waiters(120, &[54, 54], &[54], 12));
-    assert!(!can_pass_waiters(120, &[54, 54], &[54], 13));
-    assert!(can_pass_waiters(120, &[54, 54, 1], &[54], 11));
-    assert!(!can_pass_waiters(120, &[54, 54, 1], &[54], 12));
-    let mut live = vec![54];
-    live.extend([1; 54]);
-    assert!(!can_pass_waiters(120, &live, &[54], 1));
-}
-
-#[test]
-fn idle_capacity_protects_each_prefix_instead_of_individual_or_summed_heads() {
-    // Individual checks would admit two permits, delaying the second waiter
-    // when the eight-permit lease ends: both older requests need all ten.
-    assert!(!can_pass_waiters(10, &[8], &[6, 4], 2));
-    // Summing the heads would admit one permit, delaying the first waiter
-    // when the six-permit lease ends while the two-permit lease stays live.
-    assert!(!can_pass_waiters(10, &[6, 2], &[8, 1], 1));
-}
-
-#[test]
-fn idle_capacity_bitset_handles_word_boundaries_and_refuses_excessive_work() {
-    assert!(can_pass_waiters(160, &[64, 64], &[64], 32));
-    assert!(!can_pass_waiters(160, &[64, 64], &[64], 33));
-    assert!(can_pass_waiters(65_536, &[65_534], &[1], 1));
-    assert!(!can_pass_waiters(65_537, &[65_535], &[1], 1));
-    assert!(!can_pass_waiters(u64::MAX, &[u64::MAX], &[1], 1));
-    assert!(!can_pass_waiters(4, &[5], &[4], 1));
-    assert!(!can_pass_waiters(4, &[3], &[5], 1));
-    assert!(
-        can_pass_waiters(4, &[], &[], 5),
-        "no waiters leaves admission to fits"
-    );
-}
-
-#[test]
 fn queued_builds_share_only_capacity_they_cannot_use_in_each_scope() {
     for scope in ["global", "domain", "build"] {
         let directory = tempfile::tempdir().unwrap();
@@ -3264,683 +3568,40 @@ fn queued_builds_share_only_capacity_they_cannot_use_in_each_scope() {
     }
 }
 
-#[test]
-fn queued_builds_refuse_passing_when_small_live_leases_can_fill_the_head() {
-    let directory = tempfile::tempdir().unwrap();
-    let pool = pool_at(directory.path(), 120, 0);
-    let large = pool.try_admit(54, None).unwrap().unwrap();
-    let small: Vec<_> = (0..54)
-        .map(|_| pool.try_admit(1, None).unwrap().unwrap())
-        .collect();
-    let mut head = None;
-    assert!(
-        pool.try_admit_queued(54, None, &mut head)
-            .unwrap()
-            .is_none()
-    );
-    let mut newer = None;
-    assert!(
-        pool.try_admit_queued(1, None, &mut newer)
-            .unwrap()
-            .is_none()
-    );
-    drop((large, small));
-}
-
-#[derive(Clone)]
-struct SimRequest {
-    arrival: u64,
-    duration: u64,
-    record: Waiting,
-}
-
-fn sim_request(
-    ticket: u64,
-    arrival: u64,
-    weight: u64,
-    duration: u64,
-    domain: (&str, u64),
-    build: Option<(&str, u64)>,
-) -> SimRequest {
-    SimRequest {
-        arrival,
-        duration,
-        record: Waiting {
-            first_arrival_ms: None,
-            pid: None,
-            name: None,
-            mode_key: None,
-            ticket,
-            weight,
-            cpu: None,
-            memory_bytes: None,
-            cpu_cap: None,
-            mem_cap: None,
-            domain_memory_cap: None,
-            domain_cpu_cap: None,
-            priority: "normal".into(),
-            domain: domain.0.into(),
-            domain_capacity: domain.1,
-            global_capacity: None,
-            bytes_per_permit: 0,
-            build: build.map(|(id, capacity)| (id.into(), capacity)),
-            cgroups: None,
-            handoff: None,
-        },
-    }
-}
-
-fn sim_lease(record: &Waiting) -> Lease {
-    Lease {
-        version: LEASE_VERSION,
+/// A waiting request as a version that names no exact charge or cap
+/// publishes it.
+fn waiter(ticket: u64, weight: u64, domain: (&str, u64), build: Option<(&str, u64)>) -> Waiting {
+    Waiting {
+        first_arrival_ms: None,
+        pid: None,
         name: None,
         mode_key: None,
-        weight: record.weight,
-        cpu: record.cpu,
-        memory_bytes: record.memory_bytes,
-        priority: record.priority.clone(),
-        build_id: record.build.as_ref().map(|(id, _)| id.clone()),
-        domain: Some(record.domain.clone()),
+        ticket,
+        weight,
+        cpu: None,
+        memory_bytes: None,
+        cpu_cap: None,
+        mem_cap: None,
+        domain_memory_cap: None,
+        domain_cpu_cap: None,
+        priority: "normal".into(),
+        domain: domain.0.into(),
         cgroups: None,
         written: None,
-        bytes_per_permit: record.bytes_per_permit,
+        domain_capacity: domain.1,
+        global_capacity: None,
+        bytes_per_permit: 0,
+        build: build.map(|(id, capacity)| (id.into(), capacity)),
+        shape: None,
+        predicted_ms: None,
+        decayed: None,
+        handoff: None,
+        min: None,
+        party: None,
+        job_id: None,
+        job_started_ms: None,
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SimPolicy {
-    Today,
-    TodayOrPass,
-    StrictFifo,
-}
-
-#[derive(Clone)]
-struct AdmissionSimulation<'a> {
-    capacity: u64,
-    legacy_readers: bool,
-    now: u64,
-    live: Vec<Lease>,
-    finishes: Vec<u64>,
-    queue: Vec<usize>,
-    requests: &'a [SimRequest],
-    started: Vec<Option<u64>>,
-}
-
-impl<'a> AdmissionSimulation<'a> {
-    fn new(capacity: u64, initial: &[(u64, Waiting)], requests: &'a [SimRequest]) -> Self {
-        Self {
-            capacity,
-            legacy_readers: false,
-            now: 0,
-            live: initial
-                .iter()
-                .map(|(_, record)| sim_lease(record))
-                .collect(),
-            finishes: initial.iter().map(|(finish, _)| *finish).collect(),
-            queue: Vec::new(),
-            requests,
-            started: vec![None; requests.len()],
-        }
-    }
-
-    fn expire(&mut self) {
-        for index in (0..self.live.len()).rev() {
-            if self.finishes[index] <= self.now {
-                self.live.swap_remove(index);
-                self.finishes.swap_remove(index);
-            }
-        }
-    }
-
-    fn decision(&self, position: usize) -> AdmissionDecision {
-        let request = &self.requests[self.queue[position]].record;
-        self.reader_decision(
-            request.global_capacity.unwrap_or(self.capacity),
-            &self.live,
-            self.queue.iter().map(|id| &self.requests[*id].record),
-            request,
-        )
-    }
-
-    fn reader_decision<'b>(
-        &self,
-        capacity: u64,
-        live: &[Lease],
-        waiting: impl Iterator<Item = &'b Waiting>,
-        request: &Waiting,
-    ) -> AdmissionDecision {
-        if !self.legacy_readers || request.cpu.is_some() || request.memory_bytes.is_some() {
-            let waiting: Vec<_> = waiting.collect();
-            let without_logging =
-                admission_decision(capacity, live, waiting.iter().copied(), request);
-            let trace = std::cell::RefCell::new(decisions::Trace::default());
-            let with_logging = admission_decision_traced(
-                capacity,
-                live,
-                waiting.iter().copied(),
-                request,
-                Some(&trace),
-            );
-            assert_eq!(
-                without_logging, with_logging,
-                "logging must not change admission"
-            );
-            return without_logging;
-        }
-        // Use the independent fe73826 reader for the legacy process itself,
-        // including in both counterfactual forks and strict FIFO admission.
-        let live: Vec<legacy::Lease> = live
-            .iter()
-            .map(|record| serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap())
-            .collect();
-        let waiting: Vec<legacy::Waiting> = waiting
-            .map(|record| serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap())
-            .collect();
-        let request = serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
-        match legacy::admission_decision(capacity, &live, waiting.iter(), &request) {
-            legacy::AdmissionDecision::Ordered => AdmissionDecision::Ordered,
-            legacy::AdmissionDecision::Passing => AdmissionDecision::Passing,
-            legacy::AdmissionDecision::Waiting => AdmissionDecision::Waiting,
-        }
-    }
-
-    fn grant(&mut self, position: usize) {
-        let id = self.queue.remove(position);
-        let request = &self.requests[id];
-        self.live.push(sim_lease(&request.record));
-        self.finishes.push(self.now + request.duration);
-        self.started[id] = Some(self.now);
-    }
-
-    fn check_fork(&self, position: usize, strict_fifo: bool) {
-        let mut a = self.clone();
-        let mut b = self.clone();
-        let passer = self.queue[position];
-        a.grant(position);
-        let policy = if strict_fifo {
-            SimPolicy::StrictFifo
-        } else {
-            SimPolicy::Today
-        };
-        a.drain(policy);
-        b.drain(policy);
-        let protected = if strict_fifo {
-            &self.queue[..position]
-        } else {
-            &self.queue[..]
-        };
-        for id in protected {
-            if *id != passer {
-                assert!(
-                    a.started[*id].unwrap() <= b.started[*id].unwrap(),
-                    "passer ticket {} at {} delayed ticket {}: A={:?}, B={:?}",
-                    self.requests[passer].record.ticket,
-                    self.now,
-                    self.requests[*id].record.ticket,
-                    a.started[*id],
-                    b.started[*id],
-                );
-            }
-        }
-    }
-
-    fn step(&mut self, policy: SimPolicy, check_forks: Option<bool>) -> usize {
-        let mut position = 0;
-        let mut passes = 0;
-        while position < self.queue.len() {
-            let decision = if policy == SimPolicy::StrictFifo {
-                if position != 0 {
-                    break;
-                }
-                // The real decision with an empty older queue still enforces
-                // every physical ceiling, without any overtaking exceptions.
-                let request = &self.requests[self.queue[position]].record;
-                self.reader_decision(
-                    request.global_capacity.unwrap_or(self.capacity),
-                    &self.live,
-                    std::iter::empty(),
-                    request,
-                )
-            } else {
-                self.decision(position)
-            };
-            if decision == AdmissionDecision::Waiting
-                || (policy == SimPolicy::Today && decision == AdmissionDecision::Passing)
-            {
-                position += 1;
-                continue;
-            }
-            if decision == AdmissionDecision::Passing {
-                passes += 1;
-                if let Some(strict_fifo) = check_forks {
-                    self.check_fork(position, strict_fifo);
-                }
-            }
-            self.grant(position);
-        }
-        passes
-    }
-
-    fn drain(&mut self, policy: SimPolicy) {
-        while !self.queue.is_empty() {
-            self.expire();
-            self.step(policy, None);
-            if !self.queue.is_empty() {
-                self.now = *self
-                    .finishes
-                    .iter()
-                    .min()
-                    .expect("a live lease can unblock the queue");
-            }
-        }
-    }
-}
-
-fn simulate_admission(
-    capacity: u64,
-    initial: &[(u64, Waiting)],
-    requests: &[SimRequest],
-    policy: SimPolicy,
-    check_forks: Option<bool>,
-) -> (Vec<u64>, usize) {
-    let mut simulation = AdmissionSimulation::new(capacity, initial, requests);
-    let mut next = 0;
-    let mut passes = 0;
-    loop {
-        simulation.expire();
-        while next < requests.len() && requests[next].arrival <= simulation.now {
-            simulation.queue.push(next);
-            next += 1;
-        }
-        passes += simulation.step(policy, check_forks);
-        let event = simulation
-            .finishes
-            .iter()
-            .copied()
-            .chain(requests.get(next).map(|request| request.arrival))
-            .min();
-        let Some(event) = event else { break };
-        simulation.now = event;
-    }
-    assert!(simulation.queue.is_empty());
-    (
-        simulation.started.into_iter().map(Option::unwrap).collect(),
-        passes,
-    )
-}
-
-#[test]
-fn ordered_admission_prefix_regressions_keep_original_admission_times() {
-    for (initial, requests) in [
-        (vec![(2, 8), (1, 2)], vec![(0, 6, 5), (0, 4, 5), (1, 2, 10)]),
-        (
-            vec![(2, 6), (10, 2)],
-            vec![(0, 8, 5), (0, 1, 5), (1, 1, 10)],
-        ),
-    ] {
-        let initial: Vec<_> = initial
-            .into_iter()
-            .map(|(end, weight)| (end, sim_request(0, 0, weight, 1, ("host", 10), None).record))
-            .collect();
-        let requests: Vec<_> = requests
-            .into_iter()
-            .enumerate()
-            .map(|(id, (arrival, weight, duration))| {
-                sim_request(id as u64 + 1, arrival, weight, duration, ("host", 10), None)
-            })
-            .collect();
-        let (old, _) = simulate_admission(10, &initial, &requests, SimPolicy::Today, None);
-        let (new, _) =
-            simulate_admission(10, &initial, &requests, SimPolicy::TodayOrPass, Some(false));
-        assert_eq!(new, old);
-    }
-}
-
-#[test]
-fn a_passer_must_protect_the_global_pool_even_when_the_head_is_domain_blocked() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut a = pool_at(directory.path(), 4, 0);
-    a.pressure_domain = "A";
-    let mut b = pool_at(directory.path(), 4, 0);
-    b.pressure_domain = "B";
-    let first = a.try_admit(2, None).unwrap().unwrap();
-    let second = b.try_admit(1, None).unwrap().unwrap();
-    let mut head = None;
-    assert!(a.try_admit_queued(3, None, &mut head).unwrap().is_none());
-    assert!(a.try_admit_queued(1, None, &mut None).unwrap().is_none());
-    drop(first);
-    assert!(a.try_admit_queued(3, None, &mut head).unwrap().is_some());
-    drop(second);
-}
-
-#[test]
-fn today_or_pass_keeps_the_unrelated_domain_admission_at_time_one() {
-    let initial = vec![(3, sim_request(0, 0, 2, 1, ("A", 2), Some(("a", 4))).record)];
-    let requests = vec![
-        sim_request(1, 0, 1, 1, ("A", 2), Some(("a", 4))),
-        sim_request(2, 1, 2, 4, ("B", 2), Some(("b", 4))),
-        sim_request(3, 5, 1, 1, ("B", 2), Some(("b", 4))),
-        sim_request(4, 6, 1, 1, ("A", 2), Some(("a", 4))),
-    ];
-    let (old, _) = simulate_admission(4, &initial, &requests, SimPolicy::Today, None);
-    let (new, _) = simulate_admission(4, &initial, &requests, SimPolicy::TodayOrPass, None);
-    assert_eq!(new, vec![3, 1, 5, 6]);
-    assert_eq!(new, old);
-}
-
-#[test]
-fn todays_build_exception_can_refill_capacity_after_a_passer_leaves_the_queue() {
-    let initial = vec![(2, sim_request(0, 0, 2, 1, ("D", 4), Some(("h", 4))).record)];
-    let requests = vec![
-        sim_request(1, 0, 3, 1, ("D", 4), Some(("h", 4))),
-        sim_request(2, 0, 1, 1, ("D", 4), Some(("h", 4))),
-        sim_request(3, 0, 2, 2, ("D", 4), Some(("r", 4))),
-    ];
-    let mut before = AdmissionSimulation::new(4, &initial, &requests);
-    before.queue = vec![0, 1, 2];
-    assert_eq!(before.decision(1), AdmissionDecision::Passing);
-    let mut a = before.clone();
-    a.grant(1);
-    a.drain(SimPolicy::Today);
-    let mut b = before.clone();
-    b.drain(SimPolicy::Today);
-    assert_eq!(a.started, vec![Some(3), Some(0), Some(1)]);
-    assert_eq!(b.started, vec![Some(2), Some(2), Some(3)]);
-    // Today's build exception allows R from another build to refill the
-    // capacity after C finishes. It delays H one tick; the pass check itself
-    // would refuse that refill. Preserve this known scope-exception behavior.
-    assert_eq!(a.started[0].unwrap() - b.started[0].unwrap(), 1);
-    before.check_fork(1, true);
-}
-
-fn sim_random(state: &mut u64, low: u64, high: u64) -> u64 {
-    *state = state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    low + (*state >> 16) % (high - low + 1)
-}
-
-fn check_random_admission_forks(multi_scope: bool, two_dimensions: bool) {
-    let mut total_passes = 0;
-    let mut mixed_budget_workloads = 0;
-    for seed in 0..512_u64 {
-        let mut state = seed + 1;
-        let capacity = sim_random(&mut state, 4, 128);
-        let domain_count = if multi_scope {
-            sim_random(&mut state, 2, 4)
-        } else {
-            1
-        } as usize;
-        let domain_capacities: Vec<_> = (0..domain_count)
-            .map(|_| {
-                if multi_scope {
-                    sim_random(&mut state, 1, capacity)
-                } else {
-                    capacity
-                }
-            })
-            .collect();
-        let mut build_domains = Vec::new();
-        for domain in 0..domain_count {
-            let count = if multi_scope {
-                sim_random(&mut state, 1, 3)
-            } else {
-                1
-            };
-            build_domains.extend(std::iter::repeat_n(domain, count as usize));
-        }
-        let build_capacities: Vec<_> = build_domains
-            .iter()
-            .map(|_| {
-                if multi_scope {
-                    sim_random(&mut state, 1, capacity)
-                } else {
-                    capacity
-                }
-            })
-            .collect();
-        let make_request = |id, arrival, weight, duration, build: usize| {
-            let domain = build_domains[build];
-            sim_request(
-                id,
-                arrival,
-                weight,
-                duration,
-                (&format!("domain-{domain}"), domain_capacities[domain]),
-                Some((&format!("build-{build}"), build_capacities[build])),
-            )
-        };
-        let mut initial = Vec::new();
-        let mut used = 0;
-        let mut domain_used = vec![0; domain_count];
-        let mut build_used = vec![0; build_domains.len()];
-        for _ in 0..capacity {
-            if sim_random(&mut state, 0, 99) < 15 {
-                break;
-            }
-            let build = sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
-            let domain = build_domains[build];
-            let free = (capacity - used)
-                .min(domain_capacities[domain] - domain_used[domain])
-                .min(build_capacities[build] - build_used[build]);
-            if free != 0 {
-                let weight = sim_random(&mut state, 1, free);
-                let end = sim_random(&mut state, 1, 50);
-                initial.push((end, make_request(0, 0, weight, 1, build).record));
-                used += weight;
-                domain_used[domain] += weight;
-                build_used[build] += weight;
-            }
-        }
-        let mut requests = Vec::new();
-        for arrival in std::iter::repeat_n(0, sim_random(&mut state, 1, 8) as usize).chain(1..=100)
-        {
-            if arrival != 0 && sim_random(&mut state, 0, 99) >= 65 {
-                continue;
-            }
-            let build = sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
-            let limit = domain_capacities[build_domains[build]]
-                .min(build_capacities[build])
-                .min(if arrival == 0 { capacity } else { 3 });
-            let weight = sim_random(&mut state, 1, limit);
-            let duration = sim_random(&mut state, 1, 50);
-            let mut request =
-                make_request(requests.len() as u64 + 1, arrival, weight, duration, build);
-            request.record.global_capacity = Some(if multi_scope {
-                sim_random(&mut state, weight, capacity)
-            } else {
-                capacity
-            });
-            requests.push(request);
-        }
-        if two_dimensions {
-            let global_memory = capacity * 8 * MEMORY_QUANTUM + 123;
-            let mut domain_memory_used = vec![0; domain_count];
-            let mut used_memory = 0;
-            for (_, record) in &mut initial {
-                let domain = record
-                    .domain
-                    .strip_prefix("domain-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
-                let free =
-                    (global_memory - used_memory).min(local_memory - domain_memory_used[domain]);
-                let memory = sim_random(&mut state, 1, free.max(1)).min(free);
-                record.cpu = Some(record.weight);
-                record.memory_bytes = Some(memory);
-                record.mem_cap = Some(global_memory);
-                record.domain_memory_cap = Some(local_memory);
-                used_memory += memory;
-                domain_memory_used[domain] += memory;
-            }
-            for request in &mut requests {
-                let record = &mut request.record;
-                let domain = record
-                    .domain
-                    .strip_prefix("domain-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
-                record.cpu = Some(record.weight);
-                record.memory_bytes =
-                    Some(sim_random(&mut state, 1, local_memory.min(global_memory)));
-                record.mem_cap = Some(if multi_scope {
-                    sim_random(&mut state, 1, global_memory)
-                } else {
-                    global_memory
-                });
-                record.domain_memory_cap = Some(local_memory);
-            }
-        }
-        let budgets: std::collections::BTreeSet<_> = requests
-            .iter()
-            .map(|request| request.record.global_capacity)
-            .collect();
-        mixed_budget_workloads += usize::from(budgets.len() > 1);
-        let (_, passes) = simulate_admission(
-            capacity,
-            &initial,
-            &requests,
-            SimPolicy::TodayOrPass,
-            Some(multi_scope),
-        );
-        total_passes += passes;
-    }
-    assert!(total_passes > 0, "random workloads must exercise passing");
-    if multi_scope {
-        assert!(
-            mixed_budget_workloads > 0,
-            "random workloads must mix global budgets"
-        );
-    }
-}
-
-#[test]
-fn single_scope_passes_preserve_all_waiters_in_counterfactuals() {
-    check_random_admission_forks(false, false);
-}
-
-#[test]
-fn shared_scope_passes_preserve_older_waiters_with_fifo_continuations() {
-    check_random_admission_forks(true, false);
-}
-
-#[test]
-fn real_queue_protects_both_prefix_counterexamples() {
-    for (weights, heads, drop_before_pass, passer) in
-        [([8, 2], [6, 4], true, 2), ([6, 2], [8, 1], false, 1)]
-    {
-        let directory = tempfile::tempdir().unwrap();
-        let mut pool = pool_at(directory.path(), 10, 0);
-        pool.domain_capacity = 20;
-        let first = pool.try_admit(weights[0], None).unwrap().unwrap();
-        let mut second = pool.try_admit(weights[1], None).unwrap();
-        let mut head = None;
-        let mut next = None;
-        assert!(
-            pool.try_admit_queued(heads[0], None, &mut head)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            pool.try_admit_queued(heads[1], None, &mut next)
-                .unwrap()
-                .is_none()
-        );
-        if drop_before_pass {
-            drop(second.take());
-        }
-        assert!(
-            pool.try_admit_queued(passer, None, &mut None)
-                .unwrap()
-                .is_none()
-        );
-        drop(first);
-        let admitted = pool
-            .try_admit_queued(heads[0], None, &mut head)
-            .unwrap()
-            .unwrap();
-        if drop_before_pass {
-            assert!(
-                pool.try_admit_queued(heads[1], None, &mut next)
-                    .unwrap()
-                    .is_some()
-            );
-        }
-        drop((admitted, second));
-    }
-}
-
-#[test]
-fn passing_protects_the_waiting_processes_smaller_global_budget() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut older = pool_at(directory.path(), 10, 0);
-    let newer = pool_at(directory.path(), 12, 0);
-    // Keep the domain ceiling above both global budgets to isolate the
-    // process's global limit, independent of its container ceiling.
-    older.domain_capacity = 12;
-    let first = newer.try_admit(4, None).unwrap().unwrap();
-    let second = newer.try_admit(4, None).unwrap().unwrap();
-    let mut head = None;
-    assert!(
-        older
-            .try_admit_queued(6, None, &mut head)
-            .unwrap()
-            .is_none()
-    );
-    let waiting = scan_waiters(&directory.path().join(WAITERS_DIR)).unwrap();
-    assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0].global_capacity, Some(10));
-    let mut small = None;
-    assert!(
-        newer
-            .try_admit_queued(2, None, &mut small)
-            .unwrap()
-            .is_none()
-    );
-    // Against capacity 12 the passer would have two permits of slack, but
-    // the head's capacity 10 has zero. It starts on this first completion.
-    drop(first);
-    let admitted = older.try_admit_queued(6, None, &mut head).unwrap().unwrap();
-    assert!(head.is_none());
-    drop((admitted, second));
-}
-
-#[test]
-fn old_waiter_records_fall_back_to_the_request_global_capacity() {
-    let legacy: Waiting = serde_json::from_str(
-        r#"{"ticket":1,"weight":6,"priority":"normal","domain":"host","domain_capacity":12,"bytes_per_permit":0,"build":null}"#,
-    ).unwrap();
-    assert_eq!(legacy.global_capacity, None);
-    let live = vec![sim_lease(&sim_request(0, 0, 4, 1, ("host", 12), None).record); 2];
-    let request = sim_request(2, 0, 2, 1, ("host", 12), None).record;
-    assert_eq!(
-        admission_decision(12, &live, [&legacy].into_iter(), &request),
-        AdmissionDecision::Passing
-    );
-    let protected = Waiting {
-        global_capacity: Some(10),
-        ..legacy
-    };
-    assert_eq!(
-        admission_decision(12, &live, [&protected].into_iter(), &request),
-        AdmissionDecision::Waiting
-    );
-}
-
-#[test]
-fn two_budget_single_scope_passes_preserve_all_waiters() {
-    check_random_admission_forks(false, true);
-}
-
-#[test]
-fn two_budget_shared_scope_passes_preserve_older_waiters() {
-    check_random_admission_forks(true, true);
-}
-
 fn vector_attempt(pool: &Pool, cpu: u64, memory_bytes: u64) -> Option<Permit> {
     let weight = if pool.bytes_per_permit == 0 {
         cpu
@@ -4058,7 +3719,17 @@ fn domain_budgets_are_independent_and_build_slots_only_limit_cpu() {
 fn reservation_vector_and_legacy_charge_are_both_preserved() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 8, GIB);
-    let lease = pool.reserve(Some(2), Some(5 * GIB + 1)).unwrap();
+    let lease = pool
+        .reserve(
+            Some(2),
+            Some(5 * GIB + 1),
+            None,
+            None,
+            Job::default(),
+            &AtomicBool::default(),
+        )
+        .unwrap()
+        .unwrap();
     let record: Lease = serde_json::from_slice(&std::fs::read(&lease.path).unwrap()).unwrap();
     assert_eq!(
         record.resources(),
@@ -4070,7 +3741,17 @@ fn reservation_vector_and_legacy_charge_are_both_preserved() {
     assert_eq!(record.weight, 6);
     assert_eq!(record.bytes_per_permit, GIB);
     drop(lease);
-    let lease = pool.reserve(Some(2), None).unwrap();
+    let lease = pool
+        .reserve(
+            Some(2),
+            None,
+            None,
+            None,
+            Job::default(),
+            &AtomicBool::default(),
+        )
+        .unwrap()
+        .unwrap();
     let record: Lease = serde_json::from_slice(&std::fs::read(&lease.path).unwrap()).unwrap();
     assert_eq!(
         record.resources(),
@@ -4080,7 +3761,17 @@ fn reservation_vector_and_legacy_charge_are_both_preserved() {
         }
     );
     drop(lease);
-    let lease = pool.reserve(None, Some(GIB)).unwrap();
+    let lease = pool
+        .reserve(
+            None,
+            Some(GIB),
+            None,
+            None,
+            Job::default(),
+            &AtomicBool::default(),
+        )
+        .unwrap()
+        .unwrap();
     let record: Lease = serde_json::from_slice(&std::fs::read(&lease.path).unwrap()).unwrap();
     assert_eq!(
         record.resources(),
@@ -4104,27 +3795,6 @@ fn legacy_records_charge_full_weight_on_both_axes() {
     };
     assert_eq!(lease.resources(), expected);
     assert_eq!(waiter.resources(), expected);
-    let mut request = sim_request(2, 0, 1, 1, ("host", 8), None).record;
-    request.cpu = Some(1);
-    request.memory_bytes = Some(1);
-    request.cpu_cap = Some(8);
-    request.mem_cap = Some(4 * GIB);
-    request.domain_memory_cap = Some(8 * GIB);
-    assert_eq!(
-        admission_decision(
-            8,
-            std::slice::from_ref(&lease),
-            std::iter::empty(),
-            &request
-        ),
-        AdmissionDecision::Waiting
-    );
-    request.mem_cap = Some(8 * GIB);
-    request.cpu_cap = Some(4);
-    assert_eq!(
-        admission_decision(4, &[lease], std::iter::empty(), &request),
-        AdmissionDecision::Waiting
-    );
 }
 
 #[test]
@@ -4193,82 +3863,6 @@ fn demand_vectors_keep_legacy_weights_and_unmeasured_memory_guesses() {
             memory_bytes: 0
         }
     );
-}
-
-#[test]
-fn low_priority_preserves_headroom_on_both_axes() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, GIB);
-    assert_eq!(
-        yielded(pool.budget(), true),
-        Resources {
-            cpu: 6,
-            memory_bytes: 6 * GIB
-        }
-    );
-    let single = Resources {
-        cpu: 1,
-        ..pool.budget()
-    };
-    assert_eq!(
-        yielded(single, true),
-        Resources {
-            cpu: 1,
-            memory_bytes: 6 * GIB
-        }
-    );
-    assert_eq!(yielded(single, false), single);
-}
-
-#[test]
-fn quantized_memory_slack_never_exceeds_exact_byte_slack() {
-    let u = MEMORY_QUANTUM;
-    assert!(can_pass_quantized(
-        120 * u,
-        &[54 * u, 54 * u],
-        &[54 * u],
-        10 * u,
-        u
-    ));
-    assert!(!can_pass_quantized(u64::MAX, &[65535 * u], &[u], 1, u));
-    let mut state = 73;
-    let mut accepted = 0;
-    for _ in 0..2000 {
-        let cap = sim_random(&mut state, 2, 120) * u + sim_random(&mut state, 1, u - 1);
-        let live = [
-            sim_random(&mut state, 1, cap / 2),
-            sim_random(&mut state, 1, cap / 2),
-        ];
-        let older = [
-            sim_random(&mut state, 1, cap),
-            sim_random(&mut state, 1, cap),
-        ];
-        let charge = sim_random(&mut state, 1, cap / 8);
-        if can_pass_quantized(cap, &live, &older, charge, u) {
-            accepted += 1;
-            let mut prefix = 0;
-            let mut items = live.to_vec();
-            for head in older {
-                prefix += head;
-                let free = cap - live.iter().sum::<u64>();
-                let slack = (0..(1 << items.len()))
-                    .filter_map(|mask| {
-                        let removed: u64 = items
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| mask & (1 << i) != 0)
-                            .map(|(_, w)| *w)
-                            .sum();
-                        (free + removed).checked_sub(prefix)
-                    })
-                    .min()
-                    .unwrap();
-                assert!(charge <= slack);
-                items.push(head);
-            }
-        }
-    }
-    assert!(accepted > 0);
 }
 
 #[test]
@@ -4401,32 +3995,6 @@ fn old_and_new_readers_share_records_without_losing_legacy_charges() {
 }
 
 #[test]
-fn passing_protects_the_waiting_processes_smaller_memory_budget() {
-    let u = MEMORY_QUANTUM;
-    let mut older = sim_request(1, 0, 1, 1, ("host", 100), None).record;
-    older.cpu = Some(1);
-    older.memory_bytes = Some(6 * u);
-    older.cpu_cap = Some(100);
-    older.mem_cap = Some(10 * u);
-    older.domain_memory_cap = Some(100 * u);
-    let mut request = older.clone();
-    request.ticket = 2;
-    request.memory_bytes = Some(2 * u);
-    request.mem_cap = Some(12 * u);
-    let mut active = older.clone();
-    active.memory_bytes = Some(4 * u);
-    let live = vec![sim_lease(&active); 2];
-    assert_eq!(
-        admission_decision(100, &live, [&older].into_iter(), &request),
-        AdmissionDecision::Waiting
-    );
-    assert_eq!(
-        admission_decision(100, &live[1..], std::iter::empty(), &older),
-        AdmissionDecision::Ordered
-    );
-}
-
-#[test]
 fn resource_admission_refuses_arithmetic_overflow() {
     assert!(!fits(u64::MAX, 1, u64::MAX));
     assert!(!fits(u64::MAX - 1, 2, u64::MAX));
@@ -4529,7 +4097,7 @@ fn old_reader_refuses_passing_a_new_memory_limited_domain_waiter() {
 
 #[test]
 fn missing_exact_domain_caps_fall_back_to_the_legacy_scalar_on_both_axes() {
-    let mut record = sim_request(1, 0, 3, 1, ("host", 4), None).record;
+    let mut record = waiter(1, 3, ("host", 4), None);
     record.bytes_per_permit = GIB;
     let mut value = serde_json::to_value(record).unwrap();
     value.as_object_mut().unwrap().remove("domain_cpu_cap");
@@ -4561,7 +4129,6 @@ fn assert_legacy_record_fields(
     weight: u64,
     resources: Resources,
 ) {
-    std::fs::write(pool.dir.join(PRIORITY_WAIT_STAMP), b"").unwrap();
     let held = vector_attempt(pool, pool.capacity, 0).unwrap();
     let mut queued = None;
     assert!(
@@ -4580,18 +4147,12 @@ fn assert_legacy_record_fields(
             .clone()
             .unwrap_or_else(|| ledger_key(&d.name, d.links))
     });
-    let global = pool.capacity
-        - if pool.priority == SchedulerPriority::Low {
-            (pool.capacity / 4).max(1).min(pool.capacity - 1)
-        } else {
-            0
-        };
     assert_eq!(
         serde_json::to_value(legacy_waiting).unwrap(),
         serde_json::json!({
             "name": name, "mode_key": mode, "ticket": 1, "weight": weight,
             "priority": pool.priority.as_str(), "domain": pool.pressure_domain,
-            "domain_capacity": pool.legacy_domain_capacity, "global_capacity": global,
+            "domain_capacity": pool.legacy_domain_capacity, "global_capacity": pool.capacity,
             "bytes_per_permit": pool.bytes_per_permit, "build": pool.build,
         })
     );
@@ -4640,7 +4201,6 @@ fn legacy_lease_and_waiter_schema_is_preserved_across_estimator_demands_and_limi
             );
             pool.available_memory = || None;
             pool.pressure = false;
-            std::fs::write(dir.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
             pool.pressure_domain = "host";
             pool.build = Some(("build".into(), 12));
             pool.domain_capacity = 16.min(local_cpus);
@@ -4704,7 +4264,7 @@ fn legacy_lease_and_waiter_schema_is_preserved_across_estimator_demands_and_limi
             let memory = (unit > 0).then_some(3 * unit + 1);
             let reservation_weight = 2.max(memory.map_or(0, |bytes| bytes.div_ceil(unit)));
             assert_eq!(
-                pool.reservation_weight(Some(2), memory).unwrap(),
+                pool.reservation_weight(Some(2), memory, None).unwrap(),
                 reservation_weight
             );
             assert_legacy_record_fields(
@@ -4717,230 +4277,6 @@ fn legacy_lease_and_waiter_schema_is_preserved_across_estimator_demands_and_limi
                 },
             );
         }
-    }
-}
-
-fn mixed_legacy_pass_fixture() -> (Vec<Lease>, Waiting, Waiting) {
-    let mut head = sim_request(1, 0, 4, 1, ("host", 12), None).record;
-    head.bytes_per_permit = GIB;
-    head.global_capacity = Some(12);
-    let mut request = head.clone();
-    request.ticket = 2;
-    request.weight = 1;
-    request.cpu = Some(1);
-    request.memory_bytes = Some(GIB);
-    let live = [(4, 1), (1, 4), (2, 2)]
-        .map(|(cpu, mem)| {
-            let mut record = request.clone();
-            record.weight = cpu.max(mem);
-            record.cpu = Some(cpu);
-            record.memory_bytes = Some(mem * GIB);
-            sim_lease(&record)
-        })
-        .to_vec();
-    (live, head, request)
-}
-
-#[test]
-fn mixed_legacy_waiter_requires_scalar_and_vector_slack() {
-    let (live, head, request) = mixed_legacy_pass_fixture();
-    // Marking the head as a new writer leaves the vector-only policy in place.
-    let mut vector_head = head.clone();
-    vector_head.cpu = Some(4);
-    vector_head.memory_bytes = Some(4 * GIB);
-    assert_eq!(
-        admission_decision(12, &live, [&vector_head].into_iter(), &request),
-        AdmissionDecision::Passing
-    );
-    assert_eq!(
-        admission_decision(12, &live, [&head].into_iter(), &request),
-        AdmissionDecision::Waiting
-    );
-    // The weight-2 completion frees exactly enough scalar room without a passer.
-    let old_head: legacy::Waiting =
-        serde_json::from_value(serde_json::to_value(&head).unwrap()).unwrap();
-    let mut remaining: Vec<legacy::Lease> = live[..2]
-        .iter()
-        .map(|lease| serde_json::from_value(serde_json::to_value(lease).unwrap()).unwrap())
-        .collect();
-    assert_eq!(
-        legacy::admission_decision(12, &remaining, std::iter::empty(), &old_head),
-        legacy::AdmissionDecision::Ordered
-    );
-    remaining
-        .push(serde_json::from_value(serde_json::to_value(sim_lease(&request)).unwrap()).unwrap());
-    assert_eq!(
-        legacy::admission_decision(12, &remaining, std::iter::empty(), &old_head),
-        legacy::AdmissionDecision::Waiting
-    );
-    // Scalar slack alone is insufficient when the exact CPU ceiling is tighter.
-    let mut tight = request.clone();
-    tight.cpu_cap = Some(11);
-    tight.domain_capacity = 20;
-    assert!(can_pass_waiters(20, &[4, 4, 2], &[4], 1));
-    let mut roomy_head = head.clone();
-    roomy_head.global_capacity = Some(20);
-    roomy_head.domain_capacity = 20;
-    assert_eq!(
-        admission_decision(20, &live, [&roomy_head].into_iter(), &tight),
-        AdmissionDecision::Waiting
-    );
-    let mut roomy = request.clone();
-    roomy.global_capacity = Some(20);
-    roomy.domain_capacity = 20;
-    roomy_head.domain_capacity = 20;
-    assert_eq!(
-        admission_decision(20, &live, [&roomy_head].into_iter(), &roomy),
-        AdmissionDecision::Passing
-    );
-}
-
-#[test]
-fn mixed_legacy_waiter_blocks_passer_in_real_pool() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pool = pool_at(dir.path(), 12, GIB);
-    pool.pressure_domain = "host";
-    let held: Vec<_> = [(4, 1), (1, 4), (2, 2)]
-        .into_iter()
-        .map(|(cpu, mem)| pool.reserve(Some(cpu), Some(mem * GIB)).unwrap())
-        .collect();
-    let (live, head, request) = mixed_legacy_pass_fixture();
-    let waiters = dir.path().join(WAITERS_DIR);
-    std::fs::create_dir_all(&waiters).unwrap();
-    let _head_guard = pool
-        .lock_record(&waiters, &serde_json::to_vec(&head).unwrap())
-        .unwrap();
-    let mut vector_head = head.clone();
-    vector_head.cpu = Some(4);
-    vector_head.memory_bytes = Some(4 * GIB);
-    assert_eq!(
-        admission_decision(12, &live, [&vector_head].into_iter(), &request),
-        AdmissionDecision::Passing
-    );
-    assert!(pool.try_admit_queued(1, None, &mut None).unwrap().is_none());
-    drop(_head_guard);
-    let _vector_head_guard = pool
-        .lock_record(&waiters, &serde_json::to_vec(&vector_head).unwrap())
-        .unwrap();
-    assert!(pool.try_admit_queued(1, None, &mut None).unwrap().is_some());
-    drop(held);
-}
-
-#[test]
-fn mixed_version_passes_preserve_legacy_waiters_in_counterfactuals() {
-    let mut total_passes = 0;
-    for seed in 0..512_u64 {
-        let mut state = seed + 1;
-        let capacity = sim_random(&mut state, 8, 24);
-        let mut make_record = |ticket| {
-            let unit = GIB * sim_random(&mut state, 1, 2);
-            let weight = sim_random(&mut state, 1, 4);
-            let mut record = sim_request(
-                ticket,
-                0,
-                weight,
-                1,
-                ("host", capacity),
-                Some(("build", capacity)),
-            )
-            .record;
-            record.global_capacity = Some(sim_random(&mut state, 8, capacity));
-            record.bytes_per_permit = unit;
-            // Every third waiter is genuinely legacy-only. New records keep
-            // a conservative scalar weight but vary their dominant resource.
-            if ticket % 3 != 1 {
-                record.cpu = Some(sim_random(&mut state, 1, weight));
-                record.memory_bytes = Some(sim_random(&mut state, 1, weight) * unit);
-            }
-            record
-        };
-        let initial: Vec<_> = (0..3).map(|_| (1, make_record(0))).collect();
-        let mut requests: Vec<_> = (1..=12)
-            .map(|ticket| SimRequest {
-                arrival: 0,
-                duration: 1,
-                record: make_record(ticket),
-            })
-            .collect();
-        // Different completion times exercise every admitted passer's fork.
-        let initial: Vec<_> = initial
-            .into_iter()
-            .map(|(_, record)| (sim_random(&mut state, 1, 20), record))
-            .collect();
-        for request in &mut requests {
-            request.duration = sim_random(&mut state, 1, 20);
-        }
-        let mut simulation = AdmissionSimulation::new(capacity, &initial, &requests);
-        simulation.legacy_readers = true;
-        simulation.queue = (0..requests.len()).collect();
-        while !simulation.queue.is_empty() {
-            simulation.expire();
-            total_passes += simulation.step(SimPolicy::TodayOrPass, Some(true));
-            if !simulation.queue.is_empty() {
-                simulation.now = *simulation
-                    .finishes
-                    .iter()
-                    .min()
-                    .expect("live work unblocks queue");
-            }
-        }
-    }
-    eprintln!("mixed-version seeds 0..512: {total_passes} passes checked");
-    assert!(
-        total_passes > 0,
-        "mixed-version workloads must exercise passing"
-    );
-}
-
-#[test]
-fn legacy_waiter_scalar_slack_uses_its_units_and_each_shared_ceiling() {
-    for scope in [
-        "global",
-        "missing-global",
-        "domain",
-        "build",
-        "changed-unit",
-    ] {
-        let (mut live, mut head, mut request) = mixed_legacy_pass_fixture();
-        head.global_capacity = Some(20);
-        head.domain_capacity = 20;
-        request.global_capacity = Some(20);
-        request.domain_capacity = 20;
-        match scope {
-            "global" => head.global_capacity = Some(12),
-            "missing-global" => head.global_capacity = None,
-            "domain" => head.domain_capacity = 12,
-            "build" => {
-                head.build = Some(("build".into(), 12));
-                request.build = Some(("build".into(), 20));
-                for lease in &mut live {
-                    lease.build_id = Some("build".into());
-                }
-            }
-            "changed-unit" => {
-                // The head's half-sized units double every lease and the
-                // passer, while retaining the CPU floor of its own weight.
-                head.bytes_per_permit = GIB / 2;
-                head.weight = 8;
-                head.global_capacity = Some(24);
-                head.domain_capacity = 40;
-            }
-            _ => unreachable!(),
-        }
-        let fallback = if scope == "missing-global" { 12 } else { 20 };
-        let mut vector_head = head.clone();
-        vector_head.cpu = Some(head.weight);
-        vector_head.memory_bytes = Some(head.weight * head.bytes_per_permit);
-        assert_eq!(
-            admission_decision(fallback, &live, [&vector_head].into_iter(), &request),
-            AdmissionDecision::Passing,
-            "vector policy: {scope}"
-        );
-        assert_eq!(
-            admission_decision(fallback, &live, [&head].into_iter(), &request),
-            AdmissionDecision::Waiting,
-            "scalar policy: {scope}"
-        );
     }
 }
 
@@ -5555,7 +4891,7 @@ fn a_waiting_admission_plan_refreshes_when_history_changes() {
     let mut cache = None;
     let first = pool.admission_plan(&demand, &mut cache);
     let held = pool.try_admit(9, None).unwrap().unwrap();
-    let mut state = AdmissionState::new(100, false);
+    let mut state = AdmissionState::new(100, Shape::Rigid);
     assert!(
         pool.try_admit_state(
             first.resources,
@@ -5708,7 +5044,7 @@ fn repredicted_waiter_gate_logs_current_charge_and_dequeues_old_record() {
     ledger.memory_windows.insert(key.clone(), vec![500; 4]);
     let plan = pool.demand_vector_with_ledger(&demand, &ledger);
     let held = pool.try_admit(9, None).unwrap().unwrap();
-    let mut state = AdmissionState::new(100, true);
+    let mut state = AdmissionState::new(100, Shape::Rigid);
     assert!(
         pool.try_admit_state(
             plan.resources,
@@ -5783,7 +5119,8 @@ fn nextest_admission_reads_only_per_test_history() {
     );
     LEDGER_READS.with(|reads| reads.set(0));
     let permit = pool.admit(&demand).unwrap();
-    assert_eq!(LEDGER_READS.with(|reads| reads.get()), 0);
+    // One read, for its class's run-time prediction: no compiler history.
+    assert_eq!(LEDGER_READS.with(|reads| reads.get()), 1);
     let observation = demand.observation.get().unwrap();
     assert_eq!(observation.resources, plan.resources);
     assert_eq!(observation.source, "test-history");
@@ -5812,7 +5149,8 @@ fn cpu_only_compile_admission_does_not_read_compiler_history() {
     assert!(cache.is_none());
     LEDGER_READS.with(|reads| reads.set(0));
     let permit = pool.admit(&demand).unwrap();
-    assert_eq!(LEDGER_READS.with(|reads| reads.get()), 0);
+    // One read, for its class's run-time prediction: no memory history.
+    assert_eq!(LEDGER_READS.with(|reads| reads.get()), 1);
     assert_eq!(demand.observation.get().unwrap().resources, plan.resources);
     assert_eq!(plan.resources.memory_bytes, 0);
     drop(permit);
@@ -6043,6 +5381,822 @@ fn a_compiler_beneath_a_permit_holder_does_not_ask_for_a_second_permit() {
     drop(outer);
 }
 
+const PASS_BUDGET: Resources = Resources {
+    cpu: 18,
+    memory_bytes: 108 * GIB,
+};
+
+/// A one-build, one-domain, low-priority request as an admission pass sees
+/// it; without `handoff` it comes from a version that admits only itself.
+fn pass_record(ticket: u64, cpu: u64, memory_bytes: u64, handoff: bool) -> Waiting {
+    let mut record = waiter(
+        ticket,
+        cpu,
+        ("host", PASS_BUDGET.cpu),
+        Some(("run", PASS_BUDGET.cpu)),
+    );
+    record.cpu = Some(cpu);
+    record.memory_bytes = Some(memory_bytes);
+    record.priority = "low".into();
+    record.global_capacity = Some(PASS_BUDGET.cpu);
+    record.cpu_cap = Some(PASS_BUDGET.cpu);
+    record.mem_cap = Some(PASS_BUDGET.memory_bytes);
+    record.domain_cpu_cap = Some(PASS_BUDGET.cpu);
+    record.domain_memory_cap = Some(PASS_BUDGET.memory_bytes);
+    record.handoff = handoff.then_some(Handoff {
+        budget: PASS_BUDGET,
+        gate: None,
+    });
+    record.shape = handoff.then_some(Shape::Rigid);
+    record
+}
+
+/// The ticket a request that has not queued yet carries.
+const NEW: u64 = u64::MAX;
+
+struct PassCase<'a> {
+    name: &'static str,
+    /// CPU and memory of each live lease.
+    live: Vec<(u64, u64)>,
+    queue: Vec<Waiting>,
+    request: Waiting,
+    context: PassContext<'a>,
+    /// Granted tickets in grant order, `true` marking the caller's request,
+    /// with the cores each grant holds.
+    granted: Vec<(u64, bool, u64)>,
+}
+
+fn pass_grants(case: &PassCase<'_>) -> Vec<(u64, bool, u64)> {
+    let live = case
+        .live
+        .iter()
+        .map(|&(cpu, memory)| Lease::from(&pass_record(0, cpu, memory, true)))
+        .collect();
+    let handoff = case
+        .request
+        .handoff
+        .expect("a caller always publishes its handoff");
+    let pass = admission_pass(
+        live,
+        &case.queue,
+        case.request.clone(),
+        handoff,
+        case.context,
+        false,
+    );
+    pass.grants
+        .iter()
+        .map(|grant| {
+            let cores = pass.live[grant.live_before].resources().cpu;
+            match grant.grantee {
+                Grantee::Queued(index) => (pass.queue[index].ticket, false, cores),
+                Grantee::Request => (pass.request.ticket, true, cores),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn an_admission_pass_grants_what_the_pool_rule_admits() {
+    let idle = PassContext {
+        now_ms: 0,
+        available_memory: None,
+        single: false,
+    };
+    let aging = PassContext {
+        now_ms: AGING_MS,
+        ..idle
+    };
+    let available = crate::util::Available::host(GIB);
+    let short = PassContext {
+        available_memory: Some(MemoryGate {
+            available: &available,
+            dir: Path::new(""),
+            contains: listed,
+        }),
+        ..idle
+    };
+    let small = |ticket| pass_record(ticket, 1, 0, true);
+    let rigid = |ticket, cpu| pass_record(ticket, cpu, 0, true);
+    let moldable = |ticket, cpu| Waiting {
+        shape: Some(Shape::Moldable),
+        ..pass_record(ticket, cpu, 0, true)
+    };
+    let aged = |record: Waiting| Waiting {
+        first_arrival_ms: Some(0),
+        ..record
+    };
+    let predicted = |ms: u64, record: Waiting| Waiting {
+        predicted_ms: Some(ms),
+        ..record
+    };
+    let elsewhere = |record: Waiting| Waiting {
+        domain: "other".into(),
+        ..record
+    };
+    let gated = Waiting {
+        handoff: Some(Handoff {
+            budget: PASS_BUDGET,
+            gate: Some(Gate {
+                bytes: 2 * GIB,
+                until_ms: 10_000,
+            }),
+        }),
+        ..pass_record(1, 1, 2 * GIB, true)
+    };
+    let normal = Waiting {
+        priority: "normal".into(),
+        ..small(NEW)
+    };
+    let at = |priority: &str, record: Waiting| Waiting {
+        priority: priority.into(),
+        ..record
+    };
+    let at_its_build_ceiling = aged(Waiting {
+        build: Some(("run".into(), 2)),
+        ..rigid(1, 2)
+    });
+    let at_its_domain_ceiling = aged(Waiting {
+        domain_cpu_cap: Some(2),
+        ..rigid(1, 2)
+    });
+    let in_another_build = Waiting {
+        build: Some(("other".into(), PASS_BUDGET.cpu)),
+        ..small(NEW)
+    };
+    let cases = [
+        PassCase {
+            name: "the recorded wedge: a head that fits but has not polled",
+            // 02:06:20Z: twelve cores free while ticket 4946 waited at the
+            // head for 122 s and younger tests passed it one at a time.
+            live: vec![(1, GIB); 6],
+            queue: [4946].into_iter().chain(4948..=4960).map(small).collect(),
+            request: small(NEW),
+            context: idle,
+            granted: [4946]
+                .into_iter()
+                .chain(4948..=4958)
+                .map(|ticket| (ticket, false, 1))
+                .collect(),
+        },
+        PassCase {
+            name: "a younger request passes an older rigid one that does not fit",
+            live: vec![(1, 0); 17],
+            queue: vec![rigid(1, 4)],
+            request: small(NEW),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "an older moldable one starts on the one core that is free",
+            live: vec![(1, 0); 17],
+            queue: vec![moldable(1, 4)],
+            request: small(NEW),
+            context: idle,
+            granted: vec![(1, false, 1)],
+        },
+        PassCase {
+            name: "and on all it asked for once they are free",
+            live: vec![(1, 0); 14],
+            queue: vec![moldable(1, 4)],
+            request: small(NEW),
+            context: idle,
+            granted: vec![(1, false, 4)],
+        },
+        PassCase {
+            name: "an aged request short of the pool holds back every request behind it",
+            live: vec![(1, 0); 17],
+            queue: vec![aged(rigid(1, 4))],
+            request: small(NEW),
+            context: aging,
+            granted: vec![],
+        },
+        PassCase {
+            name: "but not normal work, which goes before it",
+            live: vec![(1, 0); 17],
+            queue: vec![aged(rigid(1, 4))],
+            request: normal.clone(),
+            context: aging,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "normal work goes before an older low request",
+            live: vec![(1, 0); 17],
+            queue: vec![small(1)],
+            request: normal,
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "an aged request short only of its build's ceiling holds back only that build",
+            live: vec![(2, 0)],
+            queue: vec![at_its_build_ceiling, small(2)],
+            request: in_another_build,
+            context: aging,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "one short only of its domain's ceiling holds back that domain",
+            live: vec![(2, 0)],
+            queue: vec![at_its_domain_ceiling.clone(), small(2)],
+            request: small(NEW),
+            context: aging,
+            granted: vec![],
+        },
+        PassCase {
+            name: "and leaves other domains their room",
+            live: vec![(2, 0)],
+            queue: vec![at_its_domain_ceiling],
+            request: elsewhere(small(NEW)),
+            context: aging,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "another memory domain's request is left to that domain",
+            live: vec![],
+            queue: vec![elsewhere(small(1))],
+            request: small(NEW),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "which keeps the room it could start on",
+            live: vec![(1, 0); 17],
+            queue: vec![elsewhere(small(1))],
+            request: small(NEW),
+            context: idle,
+            granted: vec![],
+        },
+        PassCase {
+            name: "a version that admits only itself is left to its own rule",
+            live: vec![(1, 0); 14],
+            queue: vec![pass_record(1, 2, 0, false), pass_record(2, 2, 0, true)],
+            request: small(NEW),
+            context: idle,
+            granted: vec![(2, false, 2), (NEW, true, 1)],
+        },
+        PassCase {
+            name: "a moldable request on an idle pool starts on all of it, not more",
+            live: vec![],
+            queue: vec![],
+            request: moldable(NEW, 20),
+            context: idle,
+            granted: vec![(NEW, true, 18)],
+        },
+        PassCase {
+            name: "aged requests go oldest first, whatever their tickets",
+            live: vec![(1, 0); 17],
+            queue: vec![
+                Waiting {
+                    first_arrival_ms: Some(10),
+                    ..small(1)
+                },
+                aged(small(2)),
+            ],
+            request: small(NEW),
+            context: PassContext {
+                now_ms: AGING_MS + 10,
+                ..idle
+            },
+            granted: vec![(2, false, 1)],
+        },
+        PassCase {
+            name: "pressure recovery grants one request per pass",
+            live: vec![],
+            queue: vec![small(1), small(2)],
+            request: small(NEW),
+            context: PassContext {
+                single: true,
+                ..idle
+            },
+            granted: vec![(1, false, 1)],
+        },
+        PassCase {
+            name: "a queued request's memory gate holds it while memory is short",
+            live: vec![(1, 0)],
+            queue: vec![gated.clone()],
+            request: small(NEW),
+            context: short,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "and lets it go at its deadline",
+            live: vec![(1, 0)],
+            queue: vec![gated],
+            request: small(NEW),
+            context: PassContext {
+                now_ms: 10_000,
+                ..short
+            },
+            granted: vec![(1, false, 1), (NEW, true, 1)],
+        },
+        PassCase {
+            name: "the caller's published record is superseded by its request",
+            live: vec![],
+            queue: vec![small(3), small(5)],
+            request: pass_record(5, 2, 0, true),
+            context: idle,
+            granted: vec![(3, false, 1), (5, true, 2)],
+        },
+        PassCase {
+            name: "a younger request predicted shorter goes before an older, longer one",
+            live: vec![(1, 0); 17],
+            queue: vec![predicted(600_000, small(1))],
+            request: predicted(1_000, small(NEW)),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "an aged request still goes before a shorter, younger one",
+            live: vec![(1, 0); 17],
+            queue: vec![aged(predicted(600_000, small(1)))],
+            request: predicted(1_000, small(NEW)),
+            context: aging,
+            granted: vec![(1, false, 1)],
+        },
+        PassCase {
+            name: "requests that aged together go by ticket, whatever their predictions",
+            live: vec![(1, 0); 17],
+            queue: vec![
+                aged(predicted(600_000, small(1))),
+                aged(predicted(1_000, small(2))),
+            ],
+            request: small(NEW),
+            context: aging,
+            granted: vec![(1, false, 1)],
+        },
+        PassCase {
+            name: "an unpredicted request goes after the predicted ones of its priority",
+            live: vec![(1, 0); 17],
+            queue: vec![small(1)],
+            request: predicted(600_000, small(NEW)),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "interactive work goes before an older, shorter gate request",
+            live: vec![(1, 0); 17],
+            queue: vec![at("normal", predicted(1_000, small(1)))],
+            request: at("interactive", predicted(600_000, small(NEW))),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "with a gate leaf and an interactive leaf both waiting, the interactive one goes first",
+            live: vec![(1, 0); 17],
+            queue: vec![at("normal", small(1)), at("interactive", small(2))],
+            request: small(NEW),
+            context: idle,
+            granted: vec![(2, false, 1)],
+        },
+        PassCase {
+            name: "fresh interactive work goes before an aged gate request: each band waits for the bands above it",
+            live: vec![(1, 0); 17],
+            queue: vec![aged(at("normal", small(1)))],
+            request: at("interactive", small(NEW)),
+            context: aging,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "interactive work goes before an older low request",
+            live: vec![(1, 0); 17],
+            queue: vec![small(1)],
+            request: at("interactive", small(NEW)),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "a priority this version does not know goes with low, never failing the pass",
+            live: vec![(1, 0); 17],
+            queue: vec![at("urgent", small(1))],
+            request: predicted(1_000, small(NEW)),
+            context: idle,
+            granted: vec![(NEW, true, 1)],
+        },
+    ];
+    for case in &cases {
+        assert_eq!(pass_grants(case), case.granted, "{}", case.name);
+    }
+}
+
+#[test]
+fn a_reservation_gathers_its_minimum_before_it_starts() {
+    let gathering = PassContext {
+        now_ms: 1_000,
+        available_memory: None,
+        single: false,
+    };
+    let at = |now_ms| PassContext {
+        now_ms,
+        ..gathering
+    };
+    // A `normal` reservation of one run's endpoint (`party`), asked at 0.
+    let reservation = |ticket, cpu, party: &str| Waiting {
+        shape: Some(Shape::Moldable),
+        priority: "normal".into(),
+        first_arrival_ms: Some(0),
+        party: Some(party.into()),
+        ..pass_record(ticket, cpu, 0, true)
+    };
+    // cargo-test-host: the whole pool asked, four cores its least, no
+    // prediction, so the run's short leaves sort before it.
+    let suite = |ticket| Waiting {
+        min: Some(4),
+        ..reservation(ticket, 18, "gate")
+    };
+    // A short leaf of a run, asked later: `cpu` cores, predicted at a second.
+    let leaf_of = |ticket, cpu, party| Waiting {
+        predicted_ms: Some(1_000),
+        first_arrival_ms: Some(1_000),
+        ..reservation(ticket, cpu, party)
+    };
+    // One of one core.
+    let leaf = |ticket, party| leaf_of(ticket, 1, party);
+    // A later low request, rigid, of a Cargo build no run names.
+    let low = |ticket| Waiting {
+        first_arrival_ms: Some(1_000),
+        ..pass_record(ticket, 1, 0, true)
+    };
+    let cases = [
+        PassCase {
+            name: "short of its minimum, it gathers rather than start on the one core free",
+            live: vec![(1, 0); 17],
+            queue: vec![],
+            request: suite(NEW),
+            context: gathering,
+            granted: vec![],
+        },
+        PassCase {
+            name: "with three more freed, it starts on the four, ahead of a later leaf of its run",
+            live: vec![(1, 0); 14],
+            queue: vec![suite(1)],
+            request: leaf(NEW, "gate"),
+            context: gathering,
+            granted: vec![(1, false, 4)],
+        },
+        PassCase {
+            name: "while it gathers, a later low request waits",
+            live: vec![(1, 0); 17],
+            queue: vec![suite(1)],
+            request: low(NEW),
+            context: gathering,
+            granted: vec![],
+        },
+        PassCase {
+            name: "and so does a later leaf of its own run",
+            live: vec![(1, 0); 17],
+            queue: vec![suite(1)],
+            request: leaf(NEW, "gate"),
+            context: gathering,
+            granted: vec![],
+        },
+        PassCase {
+            name: "but a leaf of another run is admitted",
+            live: vec![(1, 0); 17],
+            queue: vec![suite(1)],
+            request: leaf(NEW, "other"),
+            context: gathering,
+            granted: vec![(NEW, true, 1)],
+        },
+        PassCase {
+            name: "an earlier leaf of its own run is not held",
+            live: vec![(1, 0); 16],
+            queue: vec![
+                Waiting {
+                    first_arrival_ms: Some(0),
+                    ..leaf(1, "gate")
+                },
+                suite(2),
+            ],
+            request: low(NEW),
+            context: gathering,
+            granted: vec![(1, false, 1)],
+        },
+        PassCase {
+            name: "a reservation in a Cargo build is not passed by that build's later compiles",
+            live: vec![(1, 0); 17],
+            queue: vec![Waiting {
+                party: Some("run".into()),
+                ..suite(1)
+            }],
+            request: Waiting {
+                priority: "normal".into(),
+                predicted_ms: Some(1_000),
+                ..low(NEW)
+            },
+            context: gathering,
+            granted: vec![],
+        },
+        PassCase {
+            name: "a millisecond short of the aging bound it still gathers",
+            live: vec![(1, 0); 17],
+            queue: vec![suite(1)],
+            request: low(NEW),
+            context: at(AGING_MS - 1),
+            granted: vec![],
+        },
+        PassCase {
+            name: "at the aging bound it starts on what is free",
+            live: vec![(1, 0); 17],
+            queue: vec![suite(1)],
+            request: low(NEW),
+            context: at(AGING_MS),
+            granted: vec![(1, false, 1)],
+        },
+        PassCase {
+            name: "with its minimum free it starts at once on all that is free, its ask a ceiling",
+            live: vec![(1, 0); 8],
+            queue: vec![suite(1)],
+            request: low(NEW),
+            context: gathering,
+            granted: vec![(1, false, 10)],
+        },
+        PassCase {
+            name: "a minimum above its build's ceiling waits only for that ceiling",
+            live: vec![],
+            queue: vec![Waiting {
+                build: Some(("suite".into(), 2)),
+                ..suite(1)
+            }],
+            request: low(NEW),
+            context: gathering,
+            granted: vec![(1, false, 2), (NEW, true, 1)],
+        },
+        PassCase {
+            // Each would hold the other: the leaf asked after the suite, the
+            // suite comes after the leaf. The one ahead in the order goes.
+            name: "two gatherers of one run never hold each other back",
+            live: vec![(1, 0); 14],
+            queue: vec![suite(1)],
+            request: Waiting {
+                min: Some(2),
+                ..leaf_of(NEW, 2, "gate")
+            },
+            context: gathering,
+            granted: vec![(NEW, true, 2)],
+        },
+        PassCase {
+            name: "a minimum of one is no minimum",
+            live: vec![(1, 0); 17],
+            queue: vec![Waiting {
+                min: Some(1),
+                ..suite(1)
+            }],
+            request: low(NEW),
+            context: gathering,
+            granted: vec![(1, false, 1)],
+        },
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter_map(|case| {
+            let granted = pass_grants(case);
+            (granted != case.granted).then(|| {
+                format!(
+                    "{}: granted {granted:?}, expected {:?}",
+                    case.name, case.granted
+                )
+            })
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The `predicted_ms` of each admission in `dir`'s decision log, by name.
+fn admitted_predictions(dir: &Path) -> Vec<(String, Option<u64>)> {
+    std::fs::read_to_string(dir.join("decisions.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["event"] == "admitted")
+        .map(|row| {
+            (
+                row["name"].as_str().unwrap().to_owned(),
+                row.get("predicted_ms").and_then(serde_json::Value::as_u64),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_recorded_run_predicts_the_next_request_of_its_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 0);
+    let admit = |demand: &Demand| drop(pool.admit(demand).unwrap());
+    let first = Demand::new("first", false);
+    admit(&first);
+    pool.observe(&first, &ExitStatus::default(), None);
+    admit(&Demand::new("first", false));
+    // An unseen compile takes the median of the compiles' medians; a link
+    // has no history of its kind yet.
+    admit(&Demand::new("second", false));
+    admit(&Demand::new("first", true));
+    let admitted = admitted_predictions(dir.path());
+    let names: Vec<&str> = admitted.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["first", "first", "second", "first"]);
+    assert_eq!(admitted[0].1, None, "nothing of its class has run");
+    let recorded = admitted[1].1.expect("the first run was recorded");
+    assert_eq!(admitted[2].1, Some(recorded), "the kind's median");
+    assert_eq!(admitted[3].1, None, "no link has run");
+}
+
+/// The priority and decay of each admission in `dir`'s decision log, by name.
+fn admitted_bands(dir: &Path) -> Vec<(String, String, Option<serde_json::Value>)> {
+    std::fs::read_to_string(dir.join("decisions.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["event"] == "admitted")
+        .map(|row| {
+            (
+                row["name"].as_str().unwrap().to_owned(),
+                row["priority"].as_str().unwrap().to_owned(),
+                row.get("decayed").cloned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_interactive_request_decays_by_its_jobs_age_when_it_asks() {
+    const NOW: u64 = 1_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, 0);
+    pool.clock = || NOW;
+    pool.priority = SchedulerPriority::Interactive;
+    for (name, started) in [
+        ("unstarted", None),
+        ("fresh", Some(NOW - INTERACTIVE_FOR_MS + 1)),
+        ("gate", Some(NOW - INTERACTIVE_FOR_MS)),
+        ("late-gate", Some(NOW - NORMAL_UNTIL_MS + 1)),
+        ("low", Some(NOW - NORMAL_UNTIL_MS)),
+    ] {
+        pool.job_started_ms = started;
+        drop(pool.admit(&Demand::new(name, false)).unwrap());
+    }
+    // A reservation asks the same way, by the job start it names.
+    drop(
+        pool.reserve(
+            Some(1),
+            None,
+            None,
+            Some("reservation"),
+            Job {
+                id: None,
+                started_ms: Some(NOW - NORMAL_UNTIL_MS),
+            },
+            &AtomicBool::default(),
+        )
+        .unwrap()
+        .unwrap(),
+    );
+    // Only an interactive request reads its job start: a gate or low request
+    // never decays, however old its job.
+    for (priority, name) in [
+        (SchedulerPriority::Normal, "normal"),
+        (SchedulerPriority::Low, "low-declared"),
+    ] {
+        pool.priority = priority;
+        drop(pool.admit(&Demand::new(name, false)).unwrap());
+    }
+    let decayed = |to: &str, elapsed_ms: u64| {
+        Some(serde_json::json!({"from": "interactive", "to": to, "elapsed_ms": elapsed_ms}))
+    };
+    let admitted = admitted_bands(dir.path());
+    let admitted: Vec<(&str, &str, Option<serde_json::Value>)> = admitted
+        .iter()
+        .map(|(name, priority, decayed)| (name.as_str(), priority.as_str(), decayed.clone()))
+        .collect();
+    assert_eq!(
+        admitted,
+        [
+            ("unstarted", "interactive", None),
+            ("fresh", "interactive", None),
+            ("gate", "normal", decayed("normal", INTERACTIVE_FOR_MS)),
+            (
+                "late-gate",
+                "normal",
+                decayed("normal", NORMAL_UNTIL_MS - 1)
+            ),
+            ("low", "low", decayed("low", NORMAL_UNTIL_MS)),
+            ("reservation", "low", decayed("low", NORMAL_UNTIL_MS)),
+            ("normal", "normal", None),
+            ("low-declared", "low", None),
+        ]
+    );
+}
+
+#[test]
+fn an_interactive_job_decays_from_its_first_admitted_ask() {
+    // Config::load reads process environment, so run in a child process of its own.
+    const CHILD_ENV: &str = "MBX_TEST_DECAY_FIRST_ADMIT";
+    const NAME: &str = "scheduler::tests::an_interactive_job_decays_from_its_first_admitted_ask";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    const START: u64 = 1_000_000;
+    const FIRST_ASK: u64 = START + 274_000;
+
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let pool_for = |job_id: Option<&str>, job_started_ms: u64| -> Pool {
+        // SAFETY: this test runs alone in its own child process.
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("XDG_CONFIG_HOME", home.path());
+            std::env::set_var("MBX_CACHE_DIR", cache.path());
+            std::env::set_var("MBX_SCHEDULER", "true");
+            std::env::set_var("MBX_SCHEDULER_CPUS", "4");
+            std::env::set_var("MBX_SCHEDULER_RESERVE_CPUS", "0");
+            std::env::set_var("MBX_SCHEDULER_MEMORY", "none");
+            std::env::set_var("MBX_SCHEDULER_PRESSURE", "false");
+            std::env::set_var("MBX_SCHEDULER_PRIORITY", "interactive");
+            std::env::set_var("MBX_SCHEDULER_JOB_STARTED_MS", job_started_ms.to_string());
+            match job_id {
+                Some(id) => std::env::set_var("MBX_SCHEDULER_JOB_ID", id),
+                None => std::env::set_var("MBX_SCHEDULER_JOB_ID", ""),
+            }
+        }
+        let config = crate::config::Config::load().unwrap();
+        let mut pool = Pool::from_config(&config).unwrap();
+        pool.domain_capacity = 4;
+        pool.legacy_domain_capacity = 4;
+        pool.available_memory = || None;
+        pool.pressure = false;
+        pool.events = true;
+        pool.clock = || CLOCK.load(Ordering::SeqCst);
+        pool
+    };
+
+    let keyed = pool_for(Some("job-274"), START);
+
+    // 1. A job whose first ask comes 274 s after its start enters at interactive.
+    CLOCK.store(FIRST_ASK, Ordering::SeqCst);
+    let first = keyed.admit(&Demand::new("first-at-274s", false)).unwrap();
+
+    // 2. While its lease is live, asks 130 s and 250 s after first grant decay to normal and low.
+    CLOCK.store(FIRST_ASK + 130_000, Ordering::SeqCst);
+    let at_130 = keyed.admit(&Demand::new("at-130s", false)).unwrap();
+    CLOCK.store(FIRST_ASK + 250_000, Ordering::SeqCst);
+    let at_250 = keyed.admit(&Demand::new("at-250s", false)).unwrap();
+
+    // 3. After its last lease ends and the record expires, the next ask restarts the clock.
+    drop(first);
+    drop(at_130);
+    drop(at_250);
+    CLOCK.store(FIRST_ASK + 300_000, Ordering::SeqCst);
+    let restarted = keyed.admit(&Demand::new("after-expiry", false)).unwrap();
+    CLOCK.store(FIRST_ASK + 300_000 + 130_000, Ordering::SeqCst);
+    let after_restart_130 = keyed
+        .admit(&Demand::new("after-restart-130s", false))
+        .unwrap();
+    drop(restarted);
+    drop(after_restart_130);
+
+    // 4. Without job_id, decay by start is unchanged.
+    let unkeyed = pool_for(None, START);
+    CLOCK.store(FIRST_ASK, Ordering::SeqCst);
+    drop(
+        unkeyed
+            .admit(&Demand::new("without-job-id", false))
+            .unwrap(),
+    );
+
+    let decayed = |to: &str, elapsed_ms: u64| {
+        Some(serde_json::json!({"from": "interactive", "to": to, "elapsed_ms": elapsed_ms}))
+    };
+    let admitted = admitted_bands(&cache.path().join(SCHEDULER_DIR));
+    let admitted: Vec<(&str, &str, Option<serde_json::Value>)> = admitted
+        .iter()
+        .map(|(name, priority, decayed)| (name.as_str(), priority.as_str(), decayed.clone()))
+        .collect();
+    assert_eq!(
+        admitted,
+        [
+            ("first-at-274s", "interactive", None),
+            ("at-130s", "normal", decayed("normal", 130_000)),
+            ("at-250s", "low", decayed("low", 250_000)),
+            ("after-expiry", "interactive", None),
+            ("after-restart-130s", "normal", decayed("normal", 130_000)),
+            ("without-job-id", "low", decayed("low", 274_000)),
+        ]
+    );
+}
+
 #[test]
 fn eight_machine_cpus_allow_two_four_cpu_domains() {
     let directory = tempfile::tempdir().unwrap();
@@ -6109,14 +6263,11 @@ fn an_unsized_container_test_uses_local_threads_and_is_admitted() {
             .unwrap()
             .is_some()
     );
-    // An unmeasured wide thread count is bounded to half the local CPU ceiling
-    // until CPU history exists; once measured, its full core count is charged
-    // and it runs once the host is idle.
+    // A cold test binary with a high thread count is capped at half the
+    // container's ceiling until measured, so it does not hold back the pool.
     let demand = Demand::test("wide", Some(64));
-    assert_eq!(pool.demand_vector(&demand).resources.cpu, 2);
-    pool.record_cpu(&demand.name, 64).unwrap();
     let wide = pool.demand_vector(&demand);
-    assert_eq!(wide.resources.cpu, 64);
+    assert_eq!(wide.resources.cpu, 2);
     assert!(
         wide.weight <= 4,
         "the legacy weight stays within the container"
@@ -6129,15 +6280,10 @@ fn an_unsized_container_test_uses_local_threads_and_is_admitted() {
     assert!(
         pool.try_admit_named(wide.resources, wide.weight, None, &mut None, Some(&demand))
             .unwrap()
-            .is_none(),
-        "it waits while another build holds part of the host"
+            .is_some(),
+        "the capped cold binary fits beside another container's build"
     );
     drop(held);
-    assert!(
-        pool.try_admit_named(wide.resources, wide.weight, None, &mut None, Some(&demand))
-            .unwrap()
-            .is_some()
-    );
     assert!(pool.demand_vector(&Demand::new("link", true)).resources.cpu <= 4);
 }
 
@@ -6189,927 +6335,174 @@ fn a_default_memory_budget_leaves_a_large_cgroup_its_headroom() {
 }
 
 #[test]
-fn a_reserve_in_a_container_keeps_the_budget_it_had() {
-    // A 4-CPU, 8 GiB container on a 32-CPU host with two CPUs reserved. Before
-    // the pool was sized from the machine, its builds had 4 - 2 CPUs and one
-    // share of 85% of 8 GiB over those two.
+fn first_admission_clock_starts_on_handoff_lives_with_waiters_and_ignores_non_interactive() {
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    const START: u64 = 1_000_000;
+    const FIRST_ASK: u64 = START + 274_000;
+    const FIRST_GRANT: u64 = FIRST_ASK + 10_000;
+
     let dir = tempfile::tempdir().unwrap();
-    let memory = 256 * GIB / 100 * 85;
-    let mut pool = pool_at(dir.path(), 30, memory / 30);
-    pool.set_local_budget(memory, true, 4 - 2, Some(8 * GIB));
-    assert_eq!(pool.domain_capacity, 2);
-    assert_eq!(pool.bytes_per_permit, (8 * GIB / 100 * 85) / 2);
-    assert_eq!(local_cpus(0), default_capacity());
-    assert_eq!(local_cpus(default_capacity() + 5), 1);
-}
+    let blocker = pool_at(dir.path(), 1, 0);
+    let held = blocker.try_admit(1, None).unwrap().unwrap();
 
-#[test]
-fn a_reserve_comes_off_the_processs_own_cpus_as_well_as_the_pool() {
-    // A configured host budget larger than this process's CPUs, with a
-    // reserve that leaves the process one CPU of its own.
-    let local = default_capacity();
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = Config::for_test(dir.path());
-    config.scheduler.enabled = true;
-    config.scheduler.cpus = local + 10;
-    config.scheduler.reserve_cpus = local - 1;
-    let memory = crate::util::memory_total_bytes().unwrap_or(GIB).min(GIB) / 2;
-    config.scheduler.memory_bytes = Some(memory);
-    let pool = Pool::from_config(&config).unwrap();
-    assert_eq!(pool.capacity, 11);
-    assert_eq!(pool.domain_capacity, 1);
-    assert_eq!(pool.bytes_per_permit, memory);
-    let env = session_environment_with_jobs(&config, None);
-    assert!(env.contains(&(SCHED_BUILD_SLOTS_ENV.into(), "1".into())));
-    assert!(env.contains(&(SCHED_SLOT_BYTES_ENV.into(), memory.to_string())));
-}
+    let mut job = pool_at(dir.path(), 1, 0);
+    job.priority = SchedulerPriority::Interactive;
+    job.job_id = Some("job-handoff".into());
+    job.job_started_ms = Some(START);
+    job.clock = || CLOCK.load(Ordering::SeqCst);
 
-#[test]
-fn a_reserved_slice_ignores_a_waiting_normal_build() {
-    let directory = tempfile::tempdir().unwrap();
-    let low = low_pool_at(directory.path(), 8);
-    std::fs::write(directory.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-    assert_eq!(low.reserved(), 2, "the machine pool yields to the waiter");
-
-    let slice = low.within_reservation(directory.path().join("run"), 4, None);
-    assert_eq!(slice.reserved(), 0, "a run's slice does not yield again");
-}
-
-#[test]
-fn nextest_reserves_only_what_its_container_can_use() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = host_pool_with_container_budget(dir.path(), "a");
-    let memory = pool.domain_memory_capacity;
-    for threads in [4, 64] {
-        assert_eq!(
-            pool.nextest_run_reservation("cold", threads),
-            (4, Some(memory))
-        );
-    }
-    pool.record_test_history("measured", "case", Some(2 * GIB), Some(2))
-        .unwrap();
-    assert_eq!(
-        pool.nextest_run_reservation("measured", 4),
-        (4, Some(memory))
+    // First ask queues while pool is full: no grant yet, so stays interactive and writes no record.
+    CLOCK.store(FIRST_ASK, Ordering::SeqCst);
+    let mut queued_first = None;
+    assert!(
+        job.try_admit_named(
+            Resources {
+                cpu: 1,
+                memory_bytes: 0,
+            },
+            1,
+            None,
+            &mut queued_first,
+            Some(&Demand::new("queued-first", false)),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        !dir.path().join(FIRST_ADMITTED_FILE).exists(),
+        "no first-admission record before any grant"
     );
 
-    let mut cpu_only = pool_at(dir.path(), 32, 0);
-    cpu_only.domain_capacity = 4;
-    assert_eq!(cpu_only.nextest_run_reservation("cold", 64), (4, None));
-}
-
-#[test]
-fn a_reserved_slice_keeps_its_containers_limits() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = host_pool_with_container_budget(dir.path(), "a");
-    let slice = pool.within_reservation(dir.path().join("run"), 32, Some(64 * GIB));
-    assert_eq!(slice.domain_capacity, 4);
-    assert_eq!(slice.memory_capacity, pool.domain_memory_capacity);
-    assert_eq!(slice.domain_memory_capacity, pool.domain_memory_capacity);
-    assert_eq!(slice.bytes_per_permit, pool.bytes_per_permit);
-    let held = vector_attempt(&slice, 4, pool.domain_memory_capacity).unwrap();
-    assert!(vector_attempt(&slice, 1, 0).is_none());
-    assert!(vector_attempt(&slice, 0, 1).is_none());
+    // Another process releases and runs a pass that hands off to the queued interactive ask.
     drop(held);
-    assert!(vector_attempt(&slice, 1, 1).is_some());
-}
-
-#[test]
-fn low_priority_work_leaves_headroom_inside_a_container() {
-    for same_container in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut normal = pool_at(dir.path(), 32, 0);
-        normal.domain_capacity = 4;
-        normal.build = Some(("normal".into(), 2));
-        let first = normal.try_admit(1, None).unwrap().unwrap();
-        let mut queued = None;
-        let request = Resources {
-            cpu: 2,
-            memory_bytes: 0,
-        };
-        assert!(
-            normal
-                .try_admit_named(request, 2, None, &mut queued, None)
-                .unwrap()
-                .is_none()
-        );
-        std::fs::write(dir.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-        let mut low = pool_at(dir.path(), 32, 0);
-        low.domain_capacity = 4;
-        low.priority = SchedulerPriority::Low;
-        if !same_container {
-            low.pressure_domain = "other-container";
-        }
-        // Reserve a CPU only where the normal waiter could actually use it.
-        let background = low
-            .try_admit(if same_container { 2 } else { 4 }, None)
+    let mut passer = pool_at(dir.path(), 1, 0);
+    passer.clock = || CLOCK.load(Ordering::SeqCst);
+    CLOCK.store(FIRST_GRANT, Ordering::SeqCst);
+    let mut passer_queued = None;
+    assert!(
+        passer
+            .try_admit_queued(1, None, &mut passer_queued)
             .unwrap()
-            .unwrap();
-        assert!(low.try_admit(1, None).unwrap().is_none());
-        drop(first);
-        assert!(
-            normal
-                .try_admit_named(request, 2, None, &mut queued, None)
-                .unwrap()
-                .is_some()
-        );
-        drop(background);
-    }
-}
+            .is_none()
+    );
+    drop(passer_queued);
+    let first_permit = job
+        .try_admit_queued(1, None, &mut queued_first)
+        .unwrap()
+        .expect("handed-off interactive ask claims its lease");
 
-#[test]
-fn local_memory_headroom_is_reserved_only_for_local_waiters() {
-    for same_container in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut normal = pool_at(dir.path(), 32, GIB);
-        normal.domain_capacity = 4;
-        normal.domain_memory_capacity = 8 * GIB;
-        normal.build = Some(("normal".into(), 2));
-        let first = normal.try_admit(1, None).unwrap().unwrap();
-        let mut queued = None;
-        let request = Resources {
-            cpu: 2,
-            memory_bytes: 0,
-        };
-        assert!(
-            normal
-                .try_admit_named(request, 2, None, &mut queued, None)
-                .unwrap()
-                .is_none()
-        );
-        std::fs::write(dir.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
-        let mut low = pool_at(dir.path(), 32, GIB);
-        low.domain_capacity = 4;
-        low.domain_memory_capacity = 8 * GIB;
-        low.priority = SchedulerPriority::Low;
-        if !same_container {
-            low.pressure_domain = "other-container";
-        }
-        // The normal build already holds one GiB; leave two more free only
-        // when its queued work shares this container.
-        let memory = if same_container { 5 * GIB } else { 8 * GIB };
-        let background = vector_attempt(&low, 1, memory).unwrap();
-        assert!(vector_attempt(&low, 1, 1).is_none());
-        drop((background, first));
-    }
-}
+    // 130 s after the handoff grant, a second ask queues while the first lease is still held -> normal.
+    CLOCK.store(FIRST_GRANT + 130_000, Ordering::SeqCst);
+    let mut queued_second = None;
+    assert!(
+        job.try_admit_named(
+            Resources {
+                cpu: 1,
+                memory_bytes: 0,
+            },
+            1,
+            None,
+            &mut queued_second,
+            Some(&Demand::new("queued-second", false)),
+        )
+        .unwrap()
+        .is_none()
+    );
 
-#[test]
-fn memory_gated_normal_work_reserves_only_its_own_containers_headroom() {
-    for same_container in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut normal = pool_at(dir.path(), 32, GIB);
-        normal.domain_capacity = 4;
-        normal.domain_memory_capacity = 8 * GIB;
-        let held = normal.try_admit(1, None).unwrap().unwrap();
-        normal.available_memory = || Some(crate::util::Available::host(GIB));
-        let mut state = AdmissionState::new(0, false);
-        assert!(
-            normal
-                .try_admit_state(
-                    Resources {
-                        cpu: 2,
-                        memory_bytes: 3 * GIB
-                    },
-                    3,
-                    Some(3 * GIB),
-                    &mut state,
-                    None,
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            scan_waiters(&dir.path().join(WAITERS_DIR))
-                .unwrap()
-                .is_empty()
-        );
-        normal.mark_priority_wait();
-        let mut low = pool_at(dir.path(), 32, GIB);
-        low.domain_capacity = 4;
-        low.domain_memory_capacity = 8 * GIB;
-        low.priority = SchedulerPriority::Low;
-        if !same_container {
-            low.pressure_domain = "other-container";
-        }
-        let background = vector_attempt(
-            &low,
-            if same_container { 2 } else { 4 },
-            if same_container { 5 * GIB } else { 8 * GIB },
+    // First lease ends while second ask is still waiting: the live waiter keeps the record alive.
+    drop(first_permit);
+    // Block the pool with an unrelated lease? Actually second ask is waiting so a third ask
+    // at +250 s sees the waiter keeping the record alive and decays to low!
+    CLOCK.store(FIRST_GRANT + 250_000, Ordering::SeqCst);
+    let mut queued_third = None;
+    let _ = job
+        .try_admit_named(
+            Resources {
+                cpu: 1,
+                memory_bytes: 0,
+            },
+            1,
+            None,
+            &mut queued_third,
+            Some(&Demand::new("third-at-250s", false)),
         )
         .unwrap();
-        assert!(vector_attempt(&low, 1, 1).is_none());
-        drop((background, held));
-    }
-}
+    // Claim queued_second (handed off by the pass above) and drop everything for this job.
+    let second_permit = job.try_admit_queued(1, None, &mut queued_second).unwrap();
+    drop(second_permit);
+    drop(queued_second);
+    drop(queued_third);
 
-#[test]
-fn an_idle_container_keeps_headroom_for_a_younger_normal_waiter() {
-    for memory in [0, 8 * GIB] {
-        let dir = tempfile::tempdir().unwrap();
-        let unit = if memory == 0 { 0 } else { GIB };
-        let mut elsewhere = pool_at(dir.path(), 32, unit);
-        elsewhere.pressure_domain = "other-container";
-        let machine_full = vector_attempt(&elsewhere, 32, 0).unwrap();
-        let mut low = pool_at(dir.path(), 32, unit);
-        low.priority = SchedulerPriority::Low;
-        low.domain_capacity = 4;
-        low.domain_memory_capacity = memory;
-        let request = Resources {
-            cpu: if memory == 0 { 4 } else { 1 },
-            memory_bytes: memory,
-        };
-        let mut low_queue = None;
-        assert!(
-            low.try_admit_named(request, 4, None, &mut low_queue, None)
-                .unwrap()
-                .is_none()
-        );
-        let mut normal = pool_at(dir.path(), 32, unit);
-        normal.domain_capacity = 4;
-        normal.domain_memory_capacity = memory;
-        let normal_request = Resources {
-            cpu: 1,
-            memory_bytes: unit,
-        };
-        let mut normal_queue = None;
-        assert!(
-            normal
-                .try_admit_named(normal_request, 1, None, &mut normal_queue, None)
-                .unwrap()
-                .is_none()
-        );
-        normal.mark_priority_wait();
-        drop(machine_full);
-        assert!(
-            low.try_admit_named(request, 4, None, &mut low_queue, None)
-                .unwrap()
-                .is_none(),
-            "the idle-scope escape must not consume local priority headroom"
-        );
-        assert!(
-            low_queue.is_none(),
-            "an ineligible request must not block the queue"
-        );
-        let smaller = vector_attempt(&low, 1, unit)
-            .expect("smaller background work can use unreserved capacity");
-        let foreground = normal
-            .try_admit_named(normal_request, 1, None, &mut normal_queue, None)
-            .unwrap()
-            .unwrap();
-        drop((foreground, smaller));
-        std::fs::remove_file(normal.domain_priority_stamp()).unwrap();
-        assert!(
-            low.try_admit_named(request, 4, None, &mut low_queue, None)
-                .unwrap()
-                .is_some(),
-            "background work resumes once the local priority wait ends"
-        );
-    }
-}
-
-#[test]
-fn new_priority_domains_prune_old_hints_without_removing_fresh_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut active = pool_at(dir.path(), 32, 0);
-    active.pressure_domain = "active";
-    active.mark_priority_wait();
-    let directory = dir.path().join(PRIORITY_DOMAINS_DIR);
-    let gone = directory.join("gone.json");
-    let unrelated = directory.join("keep.txt");
-    for path in [&gone, &unrelated] {
-        std::fs::write(path, b"").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new().set_modified(
-                    std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60),
-                ),
-            )
-            .unwrap();
-    }
-    let mut new = pool_at(dir.path(), 32, 0);
-    new.pressure_domain = "new";
-    new.mark_priority_wait();
-    assert!(!gone.exists());
-    assert!(active.domain_priority_wait_is_fresh());
-    assert!(new.domain_priority_wait_is_fresh());
-    assert!(unrelated.exists());
-}
-
-#[test]
-fn a_charged_permit_gives_cores_back_and_takes_them_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 0);
-    let test = pool.reserve(Some(6), None).unwrap();
-    assert_eq!(test.granted_cpu(), Some(6));
-    assert!(
-        pool.try_admit(4, None).unwrap().is_none(),
-        "6 of 8 are held"
-    );
-
-    test.charge_cpu(2).unwrap();
-    let other = pool.try_admit(4, None).unwrap();
-    assert!(other.is_some(), "the 4 cores given back are free");
-
-    test.charge_cpu(100).unwrap();
-    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
-    let mut cores: Vec<_> = live.iter().map(|lease| lease.resources().cpu).collect();
-    cores.sort_unstable();
-    assert_eq!(cores, [4, 6], "never past the grant, and still held");
-
-    test.charge_cpu(0).unwrap();
-    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
-    assert!(live.iter().any(|lease| lease.cpu == Some(1)));
-}
-
-#[test]
-fn a_charged_permit_keeps_its_memory() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 1024);
-    let test = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
-    test.charge_cpu(1).unwrap();
-    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0].cpu, Some(1));
-    assert_eq!(live[0].memory_bytes, Some(3 * 1024));
-    assert_eq!(live[0].weight, 3, "the memory still costs three permits");
-}
-
-#[test]
-fn a_waiters_record_cannot_be_charged() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 0);
-    let record = pool.lock_record(dir.path(), b"{}").unwrap();
-    assert!(record.charge_cpu(1).is_err());
-}
-
-#[test]
-fn holders_are_named_and_counted_busiest_first() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 16, 0);
-    let _first = pool.reserve(Some(1), None).unwrap();
-    let _second = pool.reserve(Some(1), None).unwrap();
-    let _suite = pool.admit(&Demand::test("suite", Some(3))).unwrap();
-    assert_eq!(
-        pool.holders().unwrap(),
-        [
-            Holder {
-                name: Some("suite [test, 3 threads]".into()),
-                cpu: 3,
-                leases: 1,
-            },
-            Holder {
-                name: None,
-                cpu: 2,
-                leases: 2,
-            },
-        ]
-    );
-}
-
-#[test]
-fn a_runs_demand_counts_its_tests_and_nothing_else() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 16, 0);
-    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
-    assert_eq!(slice.demand().unwrap(), 0, "no test has started");
-
-    let _machine = pool.reserve(Some(5), None).unwrap();
-    let test = slice.reserve(Some(3), None).unwrap();
-    assert_eq!(slice.demand().unwrap(), 3);
-    test.charge_cpu(1).unwrap();
-    assert_eq!(slice.demand().unwrap(), 1);
-}
-
-/// The charge of `permit`'s lease, where `charge_cpu` keeps it.
-fn charge_file(permit: &Permit) -> PathBuf {
-    charge_paths(&permit.path).unwrap().0
-}
-
-/// What the one live lease in `dir` counts for: cores, memory and weight.
-fn counted(dir: &Path) -> (Option<u64>, Option<u64>, u64) {
-    let live = scan_leases(&dir.join(LEASES_DIR)).unwrap();
-    assert_eq!(live.len(), 1);
-    (live[0].cpu, live[0].memory_bytes, live[0].weight)
-}
-
-#[test]
-fn a_charge_leaves_the_lease_record_as_it_was() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 16, 0);
-    let permit = pool.reserve(Some(12), None).unwrap();
-    let before = std::fs::read(&permit.path).unwrap();
-    permit.charge_cpu(1).unwrap();
-    assert_eq!(std::fs::read(&permit.path).unwrap(), before);
-    assert_eq!(counted(dir.path()).0, Some(1));
-}
-
-#[test]
-fn a_charge_that_cannot_be_written_counts_the_full_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 1024);
-    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
-    permit.charge_cpu(1).unwrap();
-    assert_eq!(counted(dir.path()), (Some(1), Some(3 * 1024), 3));
-    // The new charge cannot be staged, and the old one is taken away.
-    std::fs::create_dir(charge_paths(&permit.path).unwrap().1).unwrap();
-    assert!(permit.charge_cpu(2).is_err());
-    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
-}
-
-#[test]
-fn a_charge_that_can_be_neither_written_nor_removed_counts_the_full_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 1024);
-    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
-    // Nothing can be renamed over a directory that holds a file, nor can it
-    // be removed as one.
-    let charge = charge_file(&permit);
-    std::fs::create_dir_all(charge.join("in-the-way")).unwrap();
-    assert!(permit.charge_cpu(1).is_err());
-    assert!(charge.is_dir());
-    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
-}
-
-#[test]
-fn a_charge_that_cannot_be_read_counts_the_full_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 1024);
-    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
-    permit.charge_cpu(1).unwrap();
-    let charge = charge_file(&permit);
-    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 1), ("2\n", 2)] {
-        std::fs::write(&charge, written).unwrap();
-        assert_eq!(counted(dir.path()).0, Some(cpu), "{written:?}");
-    }
-}
-
-/// Date the charge of `permit` `age` ago, as if its follower last wrote it
-/// then.
-fn age_charge(permit: &Permit, age: Duration) {
-    std::fs::File::options()
-        .write(true)
-        .open(charge_file(permit))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - age)
+    // Lost pool state (deleting first_admitted.json while a lease is held) restarts on next grant.
+    CLOCK.store(FIRST_GRANT + 300_000, Ordering::SeqCst);
+    let fresh = job
+        .admit(&Demand::new("fresh-after-all-gone", false))
         .unwrap();
-}
+    std::fs::remove_file(dir.path().join(FIRST_ADMITTED_FILE)).unwrap();
+    CLOCK.store(FIRST_GRANT + 300_000 + 250_000, Ordering::SeqCst);
+    let mut wide = pool_at(dir.path(), 4, 0);
+    wide.priority = SchedulerPriority::Interactive;
+    wide.job_id = Some("job-handoff".into());
+    wide.job_started_ms = Some(START);
+    wide.clock = || CLOCK.load(Ordering::SeqCst);
+    let after_loss = wide.admit(&Demand::new("after-state-loss", false)).unwrap();
+    drop(fresh);
+    drop(after_loss);
 
-#[test]
-fn a_charge_that_is_not_renewed_lapses_to_the_full_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 1024);
-    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
-    permit.charge_cpu(1).unwrap();
-    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW - Duration::from_secs(1));
-    assert_eq!(counted(dir.path()).0, Some(1), "still renewed in time");
-    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW + Duration::from_secs(1));
-    assert_eq!(counted(dir.path()), (Some(4), Some(1024), 4));
-    // A charge dated ahead of the clock counts only within the skew, so it
-    // cannot outlast the lapse either.
-    let date_ahead = |ahead| {
-        std::fs::File::options()
-            .write(true)
-            .open(charge_file(&permit))
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + ahead)
-            .unwrap();
-    };
-    date_ahead(CHARGE_SKEW / 2);
-    assert_eq!(counted(dir.path()).0, Some(1));
-    date_ahead(CHARGE_SKEW + Duration::from_secs(1));
-    assert_eq!(counted(dir.path()).0, Some(4));
-}
-
-#[test]
-fn a_charge_at_the_full_grant_leaves_no_charge_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 0);
-    let permit = pool.reserve(Some(4), None).unwrap();
-    permit.charge_cpu(1).unwrap();
-    permit.charge_cpu(4).unwrap();
-    assert!(!charge_file(&permit).exists());
-    assert_eq!(counted(dir.path()).0, Some(4));
-}
-
-/// A reduced charge that can be neither replaced nor removed stays readable
-/// and counts until it lapses, and then the full grant does.
-#[cfg(unix)]
-#[test]
-fn a_stranded_charge_lapses_to_the_full_grant() {
-    use std::os::unix::fs::PermissionsExt as _;
-    // SAFETY: `geteuid` only reads the caller's identity.
-    if unsafe { libc::geteuid() } == 0 {
-        // Root writes into a directory whatever its permissions.
-        return;
+    // Non-interactive priorities ignore job_id and job_started_ms completely.
+    for (priority, name) in [
+        (SchedulerPriority::Normal, "normal-with-key"),
+        (SchedulerPriority::Low, "low-with-key"),
+    ] {
+        wide.priority = priority;
+        drop(wide.admit(&Demand::new(name, false)).unwrap());
     }
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 1024);
-    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
-    permit.charge_cpu(1).unwrap();
-    let charges = dir.path().join(CHARGES_DIR);
-    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let raised = permit.charge_cpu(3);
-    let rewritten = std::fs::read_to_string(charge_file(&permit));
-    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
-    let lapsed = counted(dir.path());
-    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    assert!(raised.is_err());
-    assert_eq!(rewritten.unwrap(), "1", "the old charge is still there");
-    assert_eq!(lapsed, (Some(4), Some(1024), 4));
-}
-
-#[test]
-fn a_charge_goes_with_its_lease() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool_at(dir.path(), 8, 0);
-    let permit = pool.reserve(Some(4), None).unwrap();
-    permit.charge_cpu(1).unwrap();
-    let charge = charge_file(&permit);
-    drop(permit);
-    assert!(!charge.exists());
-
-    // A dead holder's lease and the charge it left.
-    let dead = dir.path().join(LEASES_DIR).join("dead");
-    std::fs::write(&dead, b"{}").unwrap();
-    let left = dir.path().join(CHARGES_DIR).join("dead");
-    std::fs::write(&left, b"1").unwrap();
     assert!(
-        scan_leases(&dir.path().join(LEASES_DIR))
-            .unwrap()
-            .is_empty()
+        !dir.path().join(FIRST_ADMITTED_FILE).exists(),
+        "non-interactive admissions never write a first-admission record"
     );
-    assert!(!dead.exists());
-    assert!(!left.exists());
-}
 
-/// A background collector removes 200 unused flights, 600 files, at no more
-/// than 200 unlinks a second after the first second's burst, so the sweep
-/// takes at least two seconds where the collector's own pace takes a few
-/// milliseconds.
-#[test]
-fn a_paced_flight_sweep_keeps_to_two_hundred_unlinks_a_second() {
-    let cache = tempfile::tempdir().unwrap();
-    let inflight = cache.path().join(SCHEDULER_DIR).join(INFLIGHT_DIR);
-    std::fs::create_dir_all(&inflight).unwrap();
-    let unused = std::time::SystemTime::now() - FLIGHT_MAX_AGE - Duration::from_secs(60);
-    for index in 0..200 {
-        let lock = inflight.join(format!("rustc-{index}"));
-        for path in [record_path(&lock), attempt_path(&lock), lock] {
-            std::fs::write(&path, b"").unwrap();
-            backdate(&path, unused);
-        }
-    }
-
-    let started = Instant::now();
-    let _paced = crate::store::unlink_pace::pace();
-    prune_flights(cache.path());
-    let elapsed = started.elapsed();
-
+    let decayed = |to: &str, elapsed_ms: u64| {
+        Some(serde_json::json!({"from": "interactive", "to": to, "elapsed_ms": elapsed_ms}))
+    };
+    let rows: Vec<(String, String, String, Option<serde_json::Value>)> =
+        std::fs::read_to_string(dir.path().join("decisions.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| matches!(row["event"].as_str(), Some("enqueued" | "admitted")))
+            .filter_map(|row| {
+                let name = row["name"].as_str()?.to_owned();
+                Some((
+                    row["event"].as_str()?.to_owned(),
+                    name,
+                    row["priority"].as_str()?.to_owned(),
+                    row.get("decayed").cloned(),
+                ))
+            })
+            .collect();
+    let find = |event: &str, name: &str| {
+        rows.iter()
+            .find(|(e, n, _, _)| e == event && n == name)
+            .map(|(_, _, p, d)| (p.as_str(), d.clone()))
+            .unwrap_or_else(|| panic!("missing {event} for {name} in {rows:?}"))
+    };
+    assert_eq!(find("admitted", "queued-first"), ("interactive", None));
     assert_eq!(
-        std::fs::read_dir(&inflight).unwrap().count(),
-        0,
-        "every unused flight went"
+        find("enqueued", "queued-second"),
+        ("normal", decayed("normal", 130_000))
     );
-    // The 600th unlink is due 2.995 s after the pace was armed and goes a
-    // second early, inside the burst: at 1.995 s.
-    assert!(
-        elapsed >= Duration::from_millis(1_990),
-        "600 unlinks at 200 a second after a one-second burst took {elapsed:?}"
+    assert_eq!(
+        find("enqueued", "third-at-250s"),
+        ("low", decayed("low", 250_000))
     );
-}
-
-/// A flight's lock, prediction and attempt, each last changed that long ago;
-/// `None` leaves the file out.
-fn flight_files(cache: &Path, name: &str, ages: [Option<Duration>; 3]) -> [PathBuf; 3] {
-    let inflight = cache.join(SCHEDULER_DIR).join(INFLIGHT_DIR);
-    std::fs::create_dir_all(&inflight).unwrap();
-    let lock = inflight.join(name);
-    let files = [lock.clone(), record_path(&lock), attempt_path(&lock)];
-    for (path, age) in files.iter().zip(ages) {
-        if let Some(age) = age {
-            std::fs::write(path, b"").unwrap();
-            backdate(path, std::time::SystemTime::now() - age);
-        }
-    }
-    files
-}
-
-/// The flight files `sweep` looked up.
-fn flight_lookups(sweep: impl FnOnce()) -> std::collections::BTreeSet<PathBuf> {
-    FLIGHT_LOOKUPS.with(|lookups| lookups.borrow_mut().clear());
-    sweep();
-    FLIGHT_LOOKUPS.with(|lookups| std::mem::take(&mut *lookups.borrow_mut()))
-}
-
-const MINUTE: Duration = Duration::from_secs(60);
-
-#[test]
-fn the_sweep_keeps_a_flight_used_within_the_hour_by_its_lock_alone() {
-    let cache = tempfile::tempdir().unwrap();
-    let flights = (0..50)
-        .map(|index| flight_files(cache.path(), &format!("rustc-{index}"), [Some(MINUTE); 3]))
-        .collect::<Vec<_>>();
-
-    let looked_up = flight_lookups(|| prune_flights(cache.path()));
-
-    let locks = flights.iter().map(|[lock, ..]| lock.clone()).collect();
-    assert_eq!(looked_up, locks, "one lookup decides a flight in use");
-    assert!(flights.iter().flatten().all(|file| file.exists()));
-}
-
-#[test]
-fn the_sweep_keeps_a_published_flight_idle_for_days_by_its_lock_and_prediction() {
-    let cache = tempfile::tempdir().unwrap();
-    let day = Some(Duration::from_secs(24 * 60 * 60));
-    let files = flight_files(cache.path(), "rustc-idle", [day; 3]);
-
-    let looked_up = flight_lookups(|| prune_flights(cache.path()));
-
-    assert_eq!(looked_up, files[..2].iter().cloned().collect());
-    assert!(files.iter().all(|file| file.exists()));
-}
-
-#[test]
-fn the_sweep_takes_a_flight_only_past_its_limit() {
-    let week = FLIGHT_MAX_AGE;
-    let hour = UNPUBLISHED_FLIGHT_MAX_AGE;
-    let within = |limit: Duration| Some(limit - MINUTE);
-    let past = |limit: Duration| Some(limit + MINUTE);
-    // The lock, the prediction and the attempt; whether the flight stays.
-    let cases = [
-        ([within(week), within(week), within(week)], true),
-        ([past(week), past(week), past(week)], false),
-        ([past(week), within(week), past(week)], true),
-        ([past(week), past(week), within(week)], true),
-        ([past(week), past(week), None], false),
-        ([within(hour), None, within(hour)], true),
-        ([past(hour), None, past(hour)], false),
-        ([past(hour), None, within(hour)], true),
-        ([within(hour), None, None], true),
-        ([past(hour), None, None], false),
-        // Left by an interrupted sweep, with no lock.
-        ([None, past(week), past(week)], false),
-        ([None, within(week), within(week)], true),
-        ([None, past(hour), past(hour)], true),
-    ];
-    for (ages, stays) in cases {
-        let cache = tempfile::tempdir().unwrap();
-        let files = flight_files(cache.path(), "rustc-flight", ages);
-        prune_flights(cache.path());
-        for (file, age) in files.iter().zip(ages) {
-            assert_eq!(file.exists(), stays && age.is_some(), "{ages:?} {file:?}");
-        }
-    }
-}
-
-#[test]
-fn a_flight_used_while_the_sweep_takes_its_lock_stays() {
-    let stale = Some(FLIGHT_MAX_AGE + MINUTE);
-    let idle = Some(UNPUBLISHED_FLIGHT_MAX_AGE + MINUTE);
-    // What the sweep listed, and the sidecar a compilation that released the
-    // lock early then writes: its prediction, or its next attempt.
-    let cases = [
-        ([stale, stale, stale], 1),
-        ([stale, stale, stale], 2),
-        ([idle, None, idle], 1),
-        ([idle, None, idle], 2),
-        ([idle, None, None], 1),
-    ];
-    for (ages, written) in cases {
-        let cache = tempfile::tempdir().unwrap();
-        let files = flight_files(cache.path(), "rustc-raced", ages);
-        prune_flights_with(cache.path(), |lock| {
-            assert_eq!(lock, files[0]);
-            std::fs::write(&files[written], b"fresh").unwrap();
-        });
-        assert!(files[0].exists(), "{ages:?}: the flight was just used");
-        assert_eq!(std::fs::read(&files[written]).unwrap(), b"fresh");
-        for (file, age) in files.iter().zip(ages) {
-            assert!(file.exists() || age.is_none(), "{ages:?} {file:?}");
-        }
-    }
-}
-
-const PASS_BUDGET: Resources = Resources {
-    cpu: 18,
-    memory_bytes: 108 * GIB,
-};
-
-/// A one-build, one-domain, low-priority request as an admission pass sees
-/// it; without `handoff` it comes from a version that admits only itself.
-fn pass_record(ticket: u64, cpu: u64, memory_bytes: u64, handoff: bool) -> Waiting {
-    let mut record = sim_request(
-        ticket,
-        0,
-        cpu,
-        0,
-        ("host", PASS_BUDGET.cpu),
-        Some(("run", PASS_BUDGET.cpu)),
-    )
-    .record;
-    record.cpu = Some(cpu);
-    record.memory_bytes = Some(memory_bytes);
-    record.priority = "low".into();
-    record.global_capacity = Some(PASS_BUDGET.cpu);
-    record.cpu_cap = Some(PASS_BUDGET.cpu);
-    record.mem_cap = Some(PASS_BUDGET.memory_bytes);
-    record.domain_cpu_cap = Some(PASS_BUDGET.cpu);
-    record.domain_memory_cap = Some(PASS_BUDGET.memory_bytes);
-    record.handoff = handoff.then_some(Handoff {
-        budget: PASS_BUDGET,
-        gate: None,
-    });
-    record
-}
-
-/// The ticket a request that has not queued yet carries.
-const NEW: u64 = u64::MAX;
-
-struct PassCase<'a> {
-    name: &'static str,
-    /// CPU and memory of each live lease.
-    live: Vec<(u64, u64)>,
-    queue: Vec<Waiting>,
-    request: Waiting,
-    context: PassContext<'a>,
-    /// Granted tickets in grant order, `true` marking the caller's request.
-    granted: Vec<(u64, bool)>,
-}
-
-fn pass_grants(case: &PassCase<'_>) -> Vec<(u64, bool)> {
-    let live = case
-        .live
-        .iter()
-        .map(|&(cpu, memory)| Lease::from(&pass_record(0, cpu, memory, true)))
-        .collect();
-    let handoff = case
-        .request
-        .handoff
-        .expect("a caller always publishes its handoff");
-    let pass = admission_pass(
-        live,
-        &case.queue,
-        case.request.clone(),
-        handoff,
-        case.context,
-        false,
+    assert_eq!(
+        find("admitted", "fresh-after-all-gone"),
+        ("interactive", None)
     );
-    pass.grants
-        .iter()
-        .map(|grant| match grant.grantee {
-            Grantee::Queued(index) => (pass.queue[index].ticket, false),
-            Grantee::Request => (pass.request.ticket, true),
-        })
-        .collect()
-}
-
-#[test]
-fn an_admission_pass_grants_every_request_the_ordering_rule_admits() {
-    let idle = PassContext {
-        now_ms: 0,
-        normal_waiting: false,
-        available_memory: None,
-        single: false,
-    };
-    let small = |ticket| pass_record(ticket, 1, 0, true);
-    let gated = {
-        let mut record = pass_record(1, 1, 2 * GIB, true);
-        record.handoff = Some(Handoff {
-            budget: PASS_BUDGET,
-            gate: Some(Gate {
-                bytes: 2 * GIB,
-                until_ms: 10_000,
-            }),
-        });
-        record
-    };
-    let short_available = crate::util::Available::host(GIB);
-    let short_dir = tempfile::tempdir().unwrap();
-    let short = PassContext {
-        available_memory: Some(MemoryGate {
-            available: &short_available,
-            dir: short_dir.path(),
-            contains: cgroup_contains,
-        }),
-        ..idle
-    };
-    let mut normal = small(NEW);
-    normal.priority = "normal".into();
-    let mut elsewhere = small(1);
-    elsewhere.domain = "other".into();
-    let cases = [
-        PassCase {
-            name: "the recorded wedge: a head that fits but has not polled",
-            // 02:06:20Z: twelve cores free while ticket 4946 waited at the
-            // head for 122 s and younger tests passed it one at a time.
-            live: vec![(1, GIB); 6],
-            queue: [4946].into_iter().chain(4948..=4960).map(small).collect(),
-            request: small(NEW),
-            context: idle,
-            granted: [4946]
-                .into_iter()
-                .chain(4948..=4958)
-                .map(|ticket| (ticket, false))
-                .collect(),
-        },
-        PassCase {
-            name: "an older request that does not fit still holds a younger one back",
-            live: vec![(1, 0); 17],
-            queue: vec![pass_record(1, 4, 0, true)],
-            request: small(NEW),
-            context: idle,
-            granted: vec![],
-        },
-        PassCase {
-            name: "a younger request passes in capacity the older one cannot use",
-            live: vec![(16, 0)],
-            queue: vec![pass_record(1, 4, 0, true)],
-            request: small(NEW),
-            context: idle,
-            granted: vec![(NEW, true)],
-        },
-        PassCase {
-            name: "a version that admits only itself keeps its place but its own admission",
-            live: vec![(1, 0); 14],
-            queue: vec![pass_record(1, 2, 0, false), pass_record(2, 2, 0, true)],
-            request: small(NEW),
-            context: idle,
-            granted: vec![(2, false)],
-        },
-        PassCase {
-            name: "another memory domain's request is left to that domain",
-            live: vec![],
-            queue: vec![elsewhere],
-            request: small(NEW),
-            context: idle,
-            granted: vec![(NEW, true)],
-        },
-        PassCase {
-            name: "pressure recovery grants one request per pass",
-            live: vec![],
-            queue: vec![small(1), small(2)],
-            request: small(NEW),
-            context: PassContext {
-                single: true,
-                ..idle
-            },
-            granted: vec![(1, false)],
-        },
-        PassCase {
-            name: "a queued request's memory gate holds it while memory is short",
-            live: vec![(1, 0)],
-            queue: vec![gated.clone()],
-            request: small(NEW),
-            context: short,
-            granted: vec![(NEW, true)],
-        },
-        PassCase {
-            name: "and lets it go at its deadline",
-            live: vec![(1, 0)],
-            queue: vec![gated],
-            request: small(NEW),
-            context: PassContext {
-                now_ms: 10_000,
-                ..short
-            },
-            granted: vec![(1, false), (NEW, true)],
-        },
-        PassCase {
-            name: "a low-priority request yields to waiting normal work as its holder would",
-            live: vec![(14, 0)],
-            queue: vec![pass_record(1, 4, 0, true)],
-            request: normal,
-            context: PassContext {
-                normal_waiting: true,
-                ..idle
-            },
-            granted: vec![(NEW, true)],
-        },
-        PassCase {
-            name: "and takes its whole budget when none waits",
-            live: vec![(14, 0)],
-            queue: vec![pass_record(1, 4, 0, true)],
-            request: small(NEW),
-            context: idle,
-            granted: vec![(1, false)],
-        },
-        PassCase {
-            name: "the caller's published record is superseded by its request",
-            live: vec![],
-            queue: vec![small(3), small(5)],
-            request: pass_record(5, 2, 0, true),
-            context: idle,
-            granted: vec![(3, false), (5, true)],
-        },
-    ];
-    for case in &cases {
-        assert_eq!(pass_grants(case), case.granted, "{}", case.name);
-    }
+    assert_eq!(find("admitted", "after-state-loss"), ("interactive", None));
+    assert_eq!(find("admitted", "normal-with-key"), ("normal", None));
+    assert_eq!(find("admitted", "low-with-key"), ("low", None));
 }
 
 #[test]
@@ -7150,6 +6543,73 @@ fn a_release_is_granted_to_the_queue_head_by_whoever_polls_next() {
     assert!(pool.try_admit(1, None).unwrap().is_none());
     drop(granted);
     assert!(pool.try_admit(2, None).unwrap().is_some());
+}
+
+#[test]
+fn a_handoff_gates_only_on_grants_in_the_short_memory_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut other = pool_at(directory.path(), 3, 100);
+    other.memory_cgroups = cgroups(&["other"]);
+    let mut local = pool_at(directory.path(), 3, 100);
+    local.memory_cgroups = cgroups(&["local"]);
+    let held = other.try_admit(3, None).unwrap().unwrap();
+    let (mut first, mut second, mut third) = (None, None, None);
+    for (pool, waiter) in [
+        (&other, &mut first),
+        (&local, &mut second),
+        (&local, &mut third),
+    ] {
+        assert!(
+            pool.try_admit_queued(1, Some(100), waiter)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(held);
+
+    // One pass can grant the foreign holder and the first local holder,
+    // but that new local lease gates the next predicted request in this pass.
+    local.available_memory = || {
+        Some(crate::util::Available {
+            bytes: 0,
+            limits: vec![crate::util::Limit {
+                cgroup: Some("local".into()),
+                bytes: 0,
+            }],
+        })
+    };
+    assert!(local.try_admit(3, None).unwrap().is_none());
+    let leases = scan_leases(&directory.path().join(LEASES_DIR)).unwrap();
+    assert_eq!(leases.len(), 2);
+    let first = other
+        .try_admit_queued(1, Some(100), &mut first)
+        .unwrap()
+        .unwrap();
+    let second = local
+        .try_admit_queued(1, Some(100), &mut second)
+        .unwrap()
+        .unwrap();
+    assert!(
+        local
+            .try_admit_queued(1, Some(100), &mut third)
+            .unwrap()
+            .is_none()
+    );
+    let recorded = |permit: &Permit| {
+        serde_json::from_slice::<Lease>(&std::fs::read(&permit.path).unwrap()).unwrap()
+    };
+    assert_eq!(
+        recorded(&first).cgroups.as_deref(),
+        Some(other.memory_cgroups)
+    );
+    assert!(recorded(&first).written.is_some());
+    // The worker that claimed the second handoff can now relocate just that lease.
+    local.relocate_lease(Some("supervised"));
+    assert_eq!(recorded(&second).cgroups.unwrap(), ["supervised"]);
+    assert_eq!(
+        recorded(&first).cgroups.as_deref(),
+        Some(other.memory_cgroups)
+    );
 }
 
 #[test]
@@ -7216,7 +6676,7 @@ fn a_handed_off_lease_lives_exactly_as_long_as_its_holder() {
     assert!(!live_path.exists());
     let mut state = AdmissionState {
         queued: live.take(),
-        ..AdmissionState::new(0, false)
+        ..AdmissionState::new(0, Shape::Rigid)
     };
     let permit = claim(&mut state, &leases).expect("the holder finds its grant");
     assert_eq!(
@@ -7249,6 +6709,9 @@ struct RecordedRequest {
     /// When the recorded scheduler admitted it, or its holder was killed.
     left: i64,
     admitted: bool,
+    /// How it may start: a reservation on fewer cores than it asked for, a
+    /// process mbx runs on all of them.
+    shape: Shape,
 }
 
 struct RecordedWindow {
@@ -7259,6 +6722,10 @@ struct RecordedWindow {
 }
 
 fn recorded_window() -> RecordedWindow {
+    recorded_window_from(RECORDED_WINDOW)
+}
+
+fn recorded_window_from(text: &str) -> RecordedWindow {
     let mut window = RecordedWindow {
         capacity: Resources::default(),
         leases: Vec::new(),
@@ -7269,10 +6736,7 @@ fn recorded_window() -> RecordedWindow {
         cpu: cpu.unwrap().parse().unwrap(),
         memory_bytes: memory.unwrap().parse().unwrap(),
     };
-    for line in RECORDED_WINDOW
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-    {
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
         let mut fields = line.split_whitespace();
         match fields.next() {
             Some("capacity") => window.capacity = resources(fields.next(), fields.next()),
@@ -7289,6 +6753,12 @@ fn recorded_window() -> RecordedWindow {
                 run_ms: number(fields.next()),
                 admitted: fields.next() == Some("admitted"),
                 left: number(fields.next()),
+                // A request that names no kind is a process mbx runs.
+                shape: match fields.next() {
+                    Some("reservation") => Shape::Moldable,
+                    Some("compile" | "link" | "test-binary") | None => Shape::Rigid,
+                    Some(kind) => panic!("unexpected request kind {kind}"),
+                },
             }),
             other => panic!("unexpected record {other:?}"),
         }
@@ -7302,19 +6772,18 @@ fn window_record(
     ticket: u64,
     resources: Resources,
     build: &str,
+    shape: Shape,
 ) -> Waiting {
-    let mut record = sim_request(
+    let mut record = waiter(
         ticket,
-        0,
         resources.cpu,
-        0,
         ("host", window.capacity.cpu),
         Some((build, window.capacity.cpu)),
-    )
-    .record;
+    );
     record.cpu = Some(resources.cpu);
     record.memory_bytes = Some(resources.memory_bytes);
     record.priority = "low".into();
+    record.shape = Some(shape);
     record.domain_cpu_cap = Some(window.capacity.cpu);
     record.domain_memory_cap = Some(window.capacity.memory_bytes);
     record.handoff = Some(Handoff {
@@ -7331,18 +6800,21 @@ struct IdleBehindQueue {
     /// Waits behind no older request short of room: head-of-line waits.
     unprotected_ms: i64,
     longest_unprotected_ms: i64,
-    /// Waits behind an older request short of room, the one case the
-    /// ordering rule holds a younger request back for.
+    /// Waits behind a request the rule replayed holds them back for: an
+    /// older one short of room, or under the pool rule an aged one.
     protected_ms: i64,
     longest_protected_ms: i64,
 }
 
-/// `waits` holds each request's ticket, charge, and when it waited.
+/// `waits` holds each request's ticket, charge, and when it waited. A wait is
+/// protected while an older request is short of room or, with `aging`, while
+/// another that has waited that long is.
 fn idle_behind_queue(
     capacity: Resources,
     leases: &[(Resources, i64, i64)],
     waits: &[(u64, Resources, i64, i64)],
     end: i64,
+    aging: Option<i64>,
 ) -> IdleBehindQueue {
     let mut times: Vec<i64> = leases
         .iter()
@@ -7375,7 +6847,17 @@ fn idle_behind_queue(
         for (index, wait) in waits.iter().enumerate() {
             let &(ticket, charge, _, _) = wait;
             if waiting(&wait) && capacity.fits(used, charge) {
-                if oldest_short.is_some_and(|older| older < ticket) {
+                let held = match aging {
+                    None => oldest_short.is_some_and(|older| older < ticket),
+                    Some(aging) => waits.iter().enumerate().any(|(other, held)| {
+                        let &(_, short, from, _) = held;
+                        other != index
+                            && waiting(&held)
+                            && now - from >= aging
+                            && !capacity.fits(used, short)
+                    }),
+                };
+                if held {
                     protected[index] += next - now;
                 } else {
                     unprotected[index] += next - now;
@@ -7392,20 +6874,29 @@ fn idle_behind_queue(
     }
 }
 
-/// The recorded window's arrivals, run through admission passes: at every
-/// arrival and every lease end some process runs one pass, as a queued
-/// request's next poll does within its poll interval.
-fn replay_window(window: &RecordedWindow) -> Vec<i64> {
-    let idle = PassContext {
-        now_ms: 0,
-        normal_waiting: false,
-        available_memory: None,
-        single: false,
-    };
+/// The recorded window's arrivals, run through admission passes on the pool
+/// clock, which starts at the earliest arrival: at every arrival, every lease
+/// end and every instant a waiter reaches the aging bound some process runs
+/// one pass, as a queued request's next poll does within its poll interval.
+fn replay_window(window: &RecordedWindow) -> Vec<(i64, Resources, i64)> {
+    let origin = window
+        .requests
+        .iter()
+        .map(|request| request.queued)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    let clock = |at: i64| u64::try_from(at - origin).unwrap();
+    let aging = i64::try_from(AGING_MS).unwrap();
     let mut live: Vec<(Lease, i64)> = window
         .leases
         .iter()
-        .map(|(charge, build, end)| (Lease::from(&window_record(window, 0, *charge, build)), *end))
+        .map(|(charge, build, end)| {
+            (
+                Lease::from(&window_record(window, 0, *charge, build, Shape::Rigid)),
+                *end,
+            )
+        })
         .collect();
     let mut started = vec![None; window.requests.len()];
     let mut queue: Vec<usize> = Vec::new();
@@ -7422,7 +6913,16 @@ fn replay_window(window: &RecordedWindow) -> Vec<i64> {
                 .iter()
                 .map(|&index| {
                     let request = &window.requests[index];
-                    window_record(window, request.ticket, request.resources, &request.build)
+                    Waiting {
+                        first_arrival_ms: Some(clock(request.queued)),
+                        ..window_record(
+                            window,
+                            request.ticket,
+                            request.resources,
+                            &request.build,
+                            request.shape,
+                        )
+                    }
                 })
                 .collect();
             let request = records[0].clone();
@@ -7431,30 +6931,46 @@ fn replay_window(window: &RecordedWindow) -> Vec<i64> {
                 &records,
                 request,
                 records[0].handoff.unwrap(),
-                idle,
+                PassContext {
+                    now_ms: clock(now),
+                    available_memory: None,
+                    single: false,
+                },
                 false,
             );
-            let granted: Vec<usize> = pass
+            let granted: Vec<(usize, Lease)> = pass
                 .grants
                 .iter()
-                .map(|grant| match grant.grantee {
-                    Grantee::Queued(position) => queue[position],
-                    Grantee::Request => head,
+                .map(|grant| {
+                    let index = match grant.grantee {
+                        Grantee::Queued(position) => queue[position],
+                        Grantee::Request => head,
+                    };
+                    (index, pass.live[grant.live_before].clone())
                 })
                 .collect();
-            for index in &granted {
+            for (index, lease) in &granted {
                 let request = &window.requests[*index];
-                started[*index] = Some(now);
-                let record =
-                    window_record(window, request.ticket, request.resources, &request.build);
-                live.push((Lease::from(&record), now + request.run_ms));
+                // A grant narrower than its request runs the same work on
+                // fewer cpus, for proportionally longer.
+                let asked = i64::try_from(request.resources.cpu.max(1)).unwrap();
+                let held = i64::try_from(lease.resources().cpu.max(1)).unwrap();
+                let end = now + request.run_ms * asked / held;
+                started[*index] = Some((now, lease.resources(), end));
+                live.push((lease.clone(), end));
             }
-            queue.retain(|index| !granted.contains(index));
+            queue.retain(|index| !granted.iter().any(|(granted, _)| granted == index));
         }
         let next = live
             .iter()
             .map(|&(_, end)| end)
             .chain(window.requests.get(arrivals).map(|request| request.queued))
+            .chain(
+                queue
+                    .iter()
+                    .map(|&index| window.requests[index].queued + aging)
+                    .filter(|&at| at > now),
+            )
             .min();
         match next {
             Some(next) => now = next,
@@ -7510,18 +7026,23 @@ fn the_recorded_wedge_replays_without_idle_capacity_behind_queued_work() {
             })
             .collect()
     };
-    let replayed: Vec<_> = replay_window(&window).into_iter().map(Some).collect();
+    let replayed: Vec<_> = replay_window(&window)
+        .into_iter()
+        .map(|(start, _, _)| Some(start))
+        .collect();
     let before = idle_behind_queue(
         window.capacity,
         &schedule(&recorded_starts),
         &waits(&recorded_starts),
         end,
+        None,
     );
     let after = idle_behind_queue(
         window.capacity,
         &schedule(&replayed),
         &waits(&replayed),
         end,
+        None,
     );
     let longest_wait = |starts: &[Option<i64>]| {
         waits(starts)
@@ -7553,55 +7074,701 @@ fn the_recorded_wedge_replays_without_idle_capacity_behind_queued_work() {
     );
 }
 
-/// A lease outside the request's build, so only the shared scopes see it.
-fn shared_lease(cpu: u64, memory_bytes: u64) -> Lease {
-    let mut record = pass_record(0, cpu, memory_bytes, true);
-    record.build = None;
-    Lease::from(&record)
+/// 2026-10-31 00:21-00:42 +04:00 on one 18-core host, from its observation
+/// log: `mbx reserve`s for 17 and 18 cpus at the head of the queue held the
+/// one-cpu reserves behind them for up to 176 s while cores sat idle.
+const CONVOY_WINDOW: &str = include_str!("scheduler_replay_window_20261031.txt");
+
+/// No core idles while a request could start on it, but behind a request that
+/// has waited the aging bound: a reservation starts on whatever is free up to
+/// its request, so a wide one at the head is no reason to hold narrow ones, and
+/// a process's request that does not fit is passed by those that do until it
+/// has aged (POOL_RULE, SmoothBricks' admission simulator).
+#[test]
+fn the_reserve_convoy_replays_with_cores_idle_only_behind_an_aged_request() {
+    let window = recorded_window_from(CONVOY_WINDOW);
+    let end = window
+        .requests
+        .iter()
+        .map(|request| request.left + request.run_ms)
+        .max()
+        .unwrap();
+    let replayed = replay_window(&window);
+    let aging = i64::try_from(AGING_MS).unwrap();
+    let initial = window
+        .leases
+        .iter()
+        .map(|&(charge, _, finish)| (charge, i64::MIN, finish));
+    // What each request needs to start: a reservation one core, a process
+    // all of its cores, either with all of its memory.
+    let need = |request: &RecordedRequest| Resources {
+        cpu: match request.shape {
+            Shape::Rigid => request.resources.cpu,
+            Shape::Moldable => request.resources.cpu.min(1),
+        },
+        ..request.resources
+    };
+    let leases: Vec<_> = initial
+        .chain(
+            window
+                .requests
+                .iter()
+                .zip(&replayed)
+                .map(|(_, &(start, granted, end))| (granted, start, end)),
+        )
+        .collect();
+    let waits: Vec<_> = window
+        .requests
+        .iter()
+        .zip(&replayed)
+        .map(|(request, &(start, _, _))| {
+            (request.ticket, need(request), request.queued.max(0), start)
+        })
+        .collect();
+    let idle = idle_behind_queue(window.capacity, &leases, &waits, end, Some(aging));
+    let head_wait = window
+        .requests
+        .iter()
+        .zip(&replayed)
+        .filter(|(request, _)| request.resources.cpu >= 17)
+        .map(|(request, &(start, _, _))| start - request.queued)
+        .max()
+        .unwrap();
+    assert!(
+        idle.unprotected_ms == 0 && head_wait < aging,
+        "a replayed request waited while a cpu it could start on was free, or \
+         the widest reservation waited {head_wait} ms: {idle:?}"
+    );
+}
+
+/// splitmix64 (Steele, Lea and Flood): the random pool traces' deterministic
+/// stream, so a failing seed replays.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform enough in `0..bound` for a trace.
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// One request of a random pool trace.
+#[derive(Clone, Copy, Debug)]
+struct Arrival {
+    at: u64,
+    hold_ms: u64,
+    want: Resources,
+    shape: Shape,
+    normal: bool,
+}
+
+/// A random pool trace on `PASS_BUDGET`, after SmoothBricks' admission
+/// simulator: mostly one-core requests, some mid-sized, a tenth for the whole
+/// pool or more; holds over four orders of magnitude; half charging memory, up to a
+/// share per core; half moldable; a fifth `normal`.
+fn random_trace(seed: u64) -> Vec<Arrival> {
+    let mut random = SplitMix(seed);
+    let share = PASS_BUDGET.memory_bytes / PASS_BUDGET.cpu;
+    let size = 20 + random.below(140);
+    let mut at = 0;
+    (0..size)
+        .map(|_| {
+            at += 10 + random.below(5_000);
+            let roll = random.below(100);
+            let cpu = if roll < 75 {
+                1
+            } else if roll < 90 {
+                2 + random.below(8)
+            } else {
+                17 + random.below(3)
+            };
+            Arrival {
+                at,
+                hold_ms: 10_u64.pow(u32::try_from(random.below(4)).unwrap())
+                    * (50 + random.below(150)),
+                want: Resources {
+                    cpu,
+                    memory_bytes: if random.below(2) == 0 {
+                        0
+                    } else {
+                        share * (1 + random.below(cpu))
+                    },
+                },
+                shape: if random.below(2) == 0 {
+                    Shape::Rigid
+                } else {
+                    Shape::Moldable
+                },
+                normal: random.below(5) == 0,
+            }
+        })
+        .collect()
+}
+
+/// `arrival` as its holder publishes it, queued since it arrived.
+fn trace_record(ticket: u64, arrival: &Arrival) -> Waiting {
+    Waiting {
+        first_arrival_ms: Some(arrival.at),
+        priority: if arrival.normal { "normal" } else { "low" }.into(),
+        shape: Some(arrival.shape),
+        build: None,
+        ..pass_record(ticket, arrival.want.cpu, arrival.want.memory_bytes, true)
+    }
+}
+
+/// Whether `arrival` could start beside leases that use `used` of
+/// `PASS_BUDGET`, worked out apart from the scheduler: a moldable request on
+/// one of its cores, a rigid one on all of them, either with all its memory;
+/// an axis nobody holds takes any request.
+fn could_start(arrival: &Arrival, used: Resources) -> bool {
+    let cores = match arrival.shape {
+        Shape::Rigid => arrival.want.cpu,
+        Shape::Moldable => arrival.want.cpu.min(1),
+    };
+    (used.cpu == 0 || used.cpu + cores <= PASS_BUDGET.cpu)
+        && (used.memory_bytes == 0
+            || used.memory_bytes + arrival.want.memory_bytes <= PASS_BUDGET.memory_bytes)
+}
+
+/// The pool rule's properties over one pass at `now` from `queue`, each
+/// request an index into `trace`. `granted` names each grant's request and its
+/// lease's index in `live`, the leases after the pass.
+fn check_pass(
+    seed: u64,
+    now: u64,
+    trace: &[Arrival],
+    queue: &[usize],
+    live: &[Lease],
+    granted: &[(usize, usize)],
+) {
+    let aged = |index: usize| now - trace[index].at >= AGING_MS;
+    // The pool's order, worked out apart from the scheduler.
+    let order = |index: usize| {
+        (
+            !trace[index].normal,
+            !aged(index),
+            if aged(index) { trace[index].at } else { 0 },
+            index,
+        )
+    };
+    let after = scope_used(live.iter());
+    // An axis nobody holds takes any request, so an oversize one runs: only a
+    // lone holder of an axis may hold more of it than the pool.
+    let holders = |axis: fn(Resources) -> u64| {
+        live.iter()
+            .filter(|lease| axis(lease.resources()) > 0)
+            .count()
+    };
+    assert!(
+        (after.cpu <= PASS_BUDGET.cpu || holders(|charge| charge.cpu) == 1)
+            && (after.memory_bytes <= PASS_BUDGET.memory_bytes
+                || holders(|charge| charge.memory_bytes) == 1),
+        "seed {seed} at {now} ms: the grants hold {after:?} of {PASS_BUDGET:?}"
+    );
+    for &(index, lease) in granted {
+        let held = live[lease].resources();
+        let arrival = &trace[index];
+        // A rigid request holds all of its cores; a moldable one as many of
+        // them as were free, all the pool's on an empty pool.
+        let cores = match arrival.shape {
+            Shape::Rigid => arrival.want.cpu,
+            Shape::Moldable => arrival.want.cpu.min(
+                PASS_BUDGET
+                    .cpu
+                    .saturating_sub(scope_used(live[..lease].iter()).cpu),
+            ),
+        };
+        assert!(
+            held.cpu == cores && held.memory_bytes == arrival.want.memory_bytes,
+            "seed {seed} at {now} ms: request {index} asked for {arrival:?} and holds {held:?}"
+        );
+    }
+    let waiting: Vec<usize> = queue
+        .iter()
+        .copied()
+        .filter(|index| !granted.iter().any(|&(granted, _)| granted == *index))
+        .collect();
+    for &index in &waiting {
+        // Work-conserving: a request that could start waits only behind an
+        // aged one that cannot.
+        if could_start(&trace[index], after) {
+            assert!(
+                waiting.iter().any(|&ahead| order(ahead) < order(index)
+                    && aged(ahead)
+                    && !could_start(&trace[ahead], after)),
+                "seed {seed} at {now} ms: request {index} waits while it could start"
+            );
+        }
+        // Priority: no low request starts while a normal one that could
+        // start on what was free waits.
+        if trace[index].normal {
+            for &(low, lease) in granted
+                .iter()
+                .filter(|&&(granted, _)| !trace[granted].normal)
+            {
+                assert!(
+                    !could_start(&trace[index], scope_used(live[..lease].iter())),
+                    "seed {seed} at {now} ms: low request {low} started while normal request {index} could"
+                );
+            }
+        }
+        // Aging: nothing ordered after a request that has waited the aging
+        // bound starts before it.
+        if aged(index) {
+            for &(started, _) in granted {
+                assert!(
+                    order(started) < order(index),
+                    "seed {seed} at {now} ms: request {started} started ahead of aged request {index}"
+                );
+            }
+        }
+    }
+}
+
+/// Replays `trace` through admission passes on a virtual clock: one pass at
+/// every arrival, every lease end and every instant a waiter reaches the
+/// aging bound, as a waiter's next poll runs one, checking the pool rule's
+/// properties at each. A narrower grant runs the same work on fewer cores,
+/// for proportionally longer. Returns when each request started and on how
+/// many cores; a request that never starts fails the replay.
+fn replay_trace(seed: u64, trace: &[Arrival]) -> Vec<(u64, u64)> {
+    let records: Vec<Waiting> = (1..)
+        .zip(trace)
+        .map(|(ticket, arrival)| trace_record(ticket, arrival))
+        .collect();
+    let handoff = Handoff {
+        budget: PASS_BUDGET,
+        gate: None,
+    };
+    let mut started = vec![None; trace.len()];
+    let mut live: Vec<(Lease, u64)> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut arrivals = 0;
+    let mut now = 0;
+    loop {
+        live.retain(|&(_, end)| end > now);
+        while arrivals < trace.len() && trace[arrivals].at <= now {
+            queue.push(arrivals);
+            arrivals += 1;
+        }
+        if let Some(&head) = queue.first() {
+            let waiting: Vec<Waiting> = queue.iter().map(|&index| records[index].clone()).collect();
+            let pass = admission_pass(
+                live.iter().map(|(lease, _)| lease.clone()).collect(),
+                &waiting,
+                records[head].clone(),
+                handoff,
+                PassContext {
+                    now_ms: now,
+                    available_memory: None,
+                    single: false,
+                },
+                false,
+            );
+            let granted: Vec<(usize, usize)> = pass
+                .grants
+                .iter()
+                .map(|grant| match grant.grantee {
+                    Grantee::Queued(position) => (queue[position], grant.live_before),
+                    Grantee::Request => (head, grant.live_before),
+                })
+                .collect();
+            check_pass(seed, now, trace, &queue, &pass.live, &granted);
+            for &(index, lease) in &granted {
+                let lease = pass.live[lease].clone();
+                let cores = lease.resources().cpu;
+                let end = now + trace[index].hold_ms * trace[index].want.cpu.max(1) / cores.max(1);
+                started[index] = Some((now, cores));
+                live.push((lease, end));
+            }
+            queue.retain(|index| !granted.iter().any(|&(granted, _)| granted == *index));
+        }
+        let next = live
+            .iter()
+            .map(|&(_, end)| end)
+            .chain(trace.get(arrivals).map(|arrival| arrival.at))
+            .chain(
+                queue
+                    .iter()
+                    .map(|&index| trace[index].at + AGING_MS)
+                    .filter(|&at| at > now),
+            )
+            .min();
+        match next {
+            Some(next) => now = next,
+            None => break,
+        }
+    }
+    started
+        .into_iter()
+        .enumerate()
+        .map(|(index, start)| {
+            start.unwrap_or_else(|| panic!("seed {seed}: request {index} never started"))
+        })
+        .collect()
+}
+
+/// POOL_RULE's properties over 96 random traces, each checked at every pass
+/// by `check_pass`: the grants never hold more than the pool; a request that
+/// could start waits only behind an aged one that cannot; no low request
+/// starts while a normal one that could start waits; nothing ordered after a
+/// request that has waited the aging bound starts before it; and every
+/// request starts, so every request finishes.
+#[test]
+fn the_pool_rule_keeps_its_properties_on_random_traces() {
+    let (mut aged, mut narrowed) = (0, 0);
+    for seed in 0..96 {
+        let trace = random_trace(seed);
+        for (arrival, (start, cores)) in trace.iter().zip(replay_trace(seed, &trace)) {
+            aged += usize::from(start - arrival.at >= AGING_MS);
+            narrowed += usize::from(cores < arrival.want.cpu);
+        }
+    }
+    // Neither property holds vacuously: requests did reach the aging bound,
+    // and moldable ones did start on fewer cores than they asked for.
+    assert!(aged > 0 && narrowed > 0, "{aged} aged, {narrowed} narrowed");
 }
 
 #[test]
-fn an_older_request_short_of_memory_leaves_the_cores_its_start_will_free() {
-    let mib = 1 << 20;
-    let cases = [
-        (
-            "a one-core test passes an older test waiting for memory: what frees that memory frees cores",
-            vec![shared_lease(1, 6 * GIB); 17],
-            pass_record(1, 1, 13 * GIB, true),
-            pass_record(2, 1, 64 * mib, true),
-            AdmissionDecision::Passing,
-        ),
-        (
-            "a memory-only lease can free that memory alone, freeing no core",
-            [
-                vec![shared_lease(1, 5 * GIB); 17],
-                vec![shared_lease(0, 13 * GIB)],
-            ]
-            .concat(),
-            pass_record(1, 1, 13 * GIB, true),
-            pass_record(2, 1, 64 * mib, true),
-            AdmissionDecision::Waiting,
-        ),
-        (
-            "an older request short of cores, not memory, keeps the free core",
-            vec![shared_lease(1, GIB); 17],
-            pass_record(1, 2, GIB, true),
-            pass_record(2, 1, 64 * mib, true),
-            AdmissionDecision::Waiting,
-        ),
-        (
-            "memory-only work passes an older request waiting for a core: that core frees memory",
-            vec![shared_lease(1, 6 * GIB); 17],
-            pass_record(1, 2, 6 * GIB, true),
-            pass_record(2, 0, GIB, true),
-            AdmissionDecision::Passing,
-        ),
-    ];
-    for (name, live, older, newer, expected) in cases {
+fn a_reserve_in_a_container_keeps_the_budget_it_had() {
+    // A 4-CPU, 8 GiB container on a 32-CPU host with two CPUs reserved. Before
+    // the pool was sized from the machine, its builds had 4 - 2 CPUs and one
+    // share of 85% of 8 GiB over those two.
+    let dir = tempfile::tempdir().unwrap();
+    let memory = 256 * GIB / 100 * 85;
+    let mut pool = pool_at(dir.path(), 30, memory / 30);
+    pool.set_local_budget(memory, true, 4 - 2, Some(8 * GIB));
+    assert_eq!(pool.domain_capacity, 2);
+    assert_eq!(pool.bytes_per_permit, (8 * GIB / 100 * 85) / 2);
+    assert_eq!(local_cpus(0), default_capacity());
+    assert_eq!(local_cpus(default_capacity() + 5), 1);
+}
+
+#[test]
+fn a_reserve_comes_off_the_processs_own_cpus_as_well_as_the_pool() {
+    // A configured host budget larger than this process's CPUs, with a
+    // reserve that leaves the process one CPU of its own.
+    let local = default_capacity();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(dir.path());
+    config.scheduler.enabled = true;
+    config.scheduler.cpus = local + 10;
+    config.scheduler.reserve_cpus = local - 1;
+    let memory = crate::util::memory_total_bytes().unwrap_or(GIB).min(GIB) / 2;
+    config.scheduler.memory_bytes = Some(memory);
+    let pool = Pool::from_config(&config).unwrap();
+    assert_eq!(pool.capacity, 11);
+    assert_eq!(pool.domain_capacity, 1);
+    assert_eq!(pool.bytes_per_permit, memory);
+    let env = session_environment_with_jobs(&config, None);
+    assert!(env.contains(&(SCHED_BUILD_SLOTS_ENV.into(), "1".into())));
+    assert!(env.contains(&(SCHED_SLOT_BYTES_ENV.into(), memory.to_string())));
+}
+
+#[test]
+fn nextest_reserves_only_what_its_container_can_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = host_pool_with_container_budget(dir.path(), "a");
+    let memory = pool.domain_memory_capacity;
+    for threads in [4, 64] {
         assert_eq!(
-            admission_decision(PASS_BUDGET.cpu, &live, [&older].into_iter(), &newer),
-            expected,
-            "{name}"
+            pool.nextest_run_reservation("cold", threads),
+            (4, Some(memory))
         );
     }
+    pool.record_test_history("measured", "case", Some(2 * GIB), Some(2))
+        .unwrap();
+    assert_eq!(
+        pool.nextest_run_reservation("measured", 4),
+        (4, Some(memory))
+    );
+
+    let mut cpu_only = pool_at(dir.path(), 32, 0);
+    cpu_only.domain_capacity = 4;
+    assert_eq!(cpu_only.nextest_run_reservation("cold", 64), (4, None));
+}
+
+#[test]
+fn a_reserved_slice_keeps_its_containers_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = host_pool_with_container_budget(dir.path(), "a");
+    let slice = pool.within_reservation(dir.path().join("run"), 32, Some(64 * GIB));
+    assert_eq!(slice.domain_capacity, 4);
+    assert_eq!(slice.memory_capacity, pool.domain_memory_capacity);
+    assert_eq!(slice.domain_memory_capacity, pool.domain_memory_capacity);
+    assert_eq!(slice.bytes_per_permit, pool.bytes_per_permit);
+    let held = vector_attempt(&slice, 4, pool.domain_memory_capacity).unwrap();
+    assert!(vector_attempt(&slice, 1, 0).is_none());
+    assert!(vector_attempt(&slice, 0, 1).is_none());
+    drop(held);
+    assert!(vector_attempt(&slice, 1, 1).is_some());
+}
+
+fn reserve_permit(pool: &Pool, cpus: Option<u64>, memory_bytes: Option<u64>) -> Permit {
+    pool.reserve(
+        cpus,
+        memory_bytes,
+        None,
+        None,
+        Job::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn a_charged_permit_gives_cores_back_and_takes_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let test = reserve_permit(&pool, Some(6), None);
+    assert_eq!(test.granted_cpu(), Some(6));
+    assert!(
+        pool.try_admit(4, None).unwrap().is_none(),
+        "6 of 8 are held"
+    );
+
+    test.charge_cpu(2).unwrap();
+    let other = pool.try_admit(4, None).unwrap();
+    assert!(other.is_some(), "the 4 cores given back are free");
+
+    test.charge_cpu(100).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let mut cores: Vec<_> = live.iter().map(|lease| lease.resources().cpu).collect();
+    cores.sort_unstable();
+    assert_eq!(cores, [4, 6], "never past the grant, and still held");
+
+    test.charge_cpu(0).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert!(live.iter().any(|lease| lease.cpu == Some(1)));
+}
+
+#[test]
+fn a_charged_permit_keeps_its_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let test = reserve_permit(&pool, Some(4), Some(3 * 1024));
+    test.charge_cpu(1).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].cpu, Some(1));
+    assert_eq!(live[0].memory_bytes, Some(3 * 1024));
+    assert_eq!(live[0].weight, 3, "the memory still costs three permits");
+}
+
+#[test]
+fn a_waiters_record_cannot_be_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let record = pool.lock_record(dir.path(), b"{}").unwrap();
+    assert!(record.charge_cpu(1).is_err());
+}
+
+#[test]
+fn holders_are_named_and_counted_busiest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let _first = reserve_permit(&pool, Some(1), None);
+    let _second = reserve_permit(&pool, Some(1), None);
+    let _suite = pool.admit(&Demand::test("suite", Some(3))).unwrap();
+    assert_eq!(
+        pool.holders().unwrap(),
+        [
+            Holder {
+                name: Some("suite [test, 3 threads]".into()),
+                cpu: 3,
+                leases: 1,
+            },
+            Holder {
+                name: None,
+                cpu: 2,
+                leases: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_runs_demand_counts_its_tests_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+    assert_eq!(slice.demand().unwrap(), 0, "no test has started");
+
+    let _machine = reserve_permit(&pool, Some(5), None);
+    let test = reserve_permit(&slice, Some(3), None);
+    assert_eq!(slice.demand().unwrap(), 3);
+    test.charge_cpu(1).unwrap();
+    assert_eq!(slice.demand().unwrap(), 1);
+}
+
+/// The charge of `permit`'s lease, where `charge_cpu` keeps it.
+fn charge_file(permit: &Permit) -> PathBuf {
+    charge_paths(&permit.path).unwrap().0
+}
+
+/// What the one live lease in `dir` counts for: cores, memory and weight.
+fn counted(dir: &Path) -> (Option<u64>, Option<u64>, u64) {
+    let live = scan_leases(&dir.join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    (live[0].cpu, live[0].memory_bytes, live[0].weight)
+}
+
+#[test]
+fn a_charge_leaves_the_lease_record_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let permit = reserve_permit(&pool, Some(12), None);
+    let before = std::fs::read(&permit.path).unwrap();
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(std::fs::read(&permit.path).unwrap(), before);
+    assert_eq!(counted(dir.path()).0, Some(1));
+}
+
+#[test]
+fn a_charge_that_cannot_be_written_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = reserve_permit(&pool, Some(4), Some(3 * 1024));
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(counted(dir.path()), (Some(1), Some(3 * 1024), 3));
+    // The new charge cannot be staged, and the old one is taken away.
+    std::fs::create_dir(charge_paths(&permit.path).unwrap().1).unwrap();
+    assert!(permit.charge_cpu(2).is_err());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_can_be_neither_written_nor_removed_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = reserve_permit(&pool, Some(4), Some(3 * 1024));
+    // Nothing can be renamed over a directory that holds a file, nor can it
+    // be removed as one.
+    let charge = charge_file(&permit);
+    std::fs::create_dir_all(charge.join("in-the-way")).unwrap();
+    assert!(permit.charge_cpu(1).is_err());
+    assert!(charge.is_dir());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_cannot_be_read_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = reserve_permit(&pool, Some(4), Some(1024));
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 1), ("2\n", 2)] {
+        std::fs::write(&charge, written).unwrap();
+        assert_eq!(counted(dir.path()).0, Some(cpu), "{written:?}");
+    }
+}
+
+/// Date the charge of `permit` `age` ago, as if its follower last wrote it
+/// then.
+fn age_charge(permit: &Permit, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(charge_file(permit))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+#[test]
+fn a_charge_that_is_not_renewed_lapses_to_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = reserve_permit(&pool, Some(4), Some(1024));
+    permit.charge_cpu(1).unwrap();
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW - Duration::from_secs(1));
+    assert_eq!(counted(dir.path()).0, Some(1), "still renewed in time");
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW + Duration::from_secs(1));
+    assert_eq!(counted(dir.path()), (Some(4), Some(1024), 4));
+    // A charge dated ahead of the clock counts only within the skew, so it
+    // cannot outlast the lapse either.
+    let date_ahead = |ahead| {
+        std::fs::File::options()
+            .write(true)
+            .open(charge_file(&permit))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + ahead)
+            .unwrap();
+    };
+    date_ahead(CHARGE_SKEW / 2);
+    assert_eq!(counted(dir.path()).0, Some(1));
+    date_ahead(CHARGE_SKEW + Duration::from_secs(1));
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+#[test]
+fn a_charge_at_the_full_grant_leaves_no_charge_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = reserve_permit(&pool, Some(4), None);
+    permit.charge_cpu(1).unwrap();
+    permit.charge_cpu(4).unwrap();
+    assert!(!charge_file(&permit).exists());
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+/// A reduced charge that can be neither replaced nor removed stays readable
+/// and counts until it lapses, and then the full grant does.
+#[cfg(unix)]
+#[test]
+fn a_stranded_charge_lapses_to_the_full_grant() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: `geteuid` only reads the caller's identity.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root writes into a directory whatever its permissions.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = reserve_permit(&pool, Some(4), Some(1024));
+    permit.charge_cpu(1).unwrap();
+    let charges = dir.path().join(CHARGES_DIR);
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let raised = permit.charge_cpu(3);
+    let rewritten = std::fs::read_to_string(charge_file(&permit));
+    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
+    let lapsed = counted(dir.path());
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(raised.is_err());
+    assert_eq!(rewritten.unwrap(), "1", "the old charge is still there");
+    assert_eq!(lapsed, (Some(4), Some(1024), 4));
+}
+
+#[test]
+fn a_charge_goes_with_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = reserve_permit(&pool, Some(4), None);
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    drop(permit);
+    assert!(!charge.exists());
+
+    // A dead holder's lease and the charge it left.
+    let dead = dir.path().join(LEASES_DIR).join("dead");
+    std::fs::write(&dead, b"{}").unwrap();
+    let left = dir.path().join(CHARGES_DIR).join("dead");
+    std::fs::write(&left, b"1").unwrap();
+    assert!(
+        scan_leases(&dir.path().join(LEASES_DIR))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!dead.exists());
+    assert!(!left.exists());
 }

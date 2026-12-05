@@ -165,8 +165,9 @@ For repeated admission observation, use the lightweight activity-only projection
 mbx stats --scheduler --json --activity
 ```
 
-Its version 2 JSON contains only `version` and `scheduler.activity`, using the
-same activity scan as the full report. It does not collect store, target or
+Its version 2 JSON contains only `version`, `scheduler.activity`, and
+`scheduler.first_admitted`, using the same read-only activity and
+first-admission reads as the full report. It does not collect store, target or
 sharing statistics, or read the memory ledger, accuracy observations or decision
 histories. `--activity` requires both `--scheduler` and `--json`; other
 combinations are usage errors. Full statistics keep their version 1 format.
@@ -180,6 +181,10 @@ waiters without a recorded PID expose `pid: null`; their ticket is still shown.
 Leases expose all four fields as null rather than reconstructing identity from
 filenames. A waiter rewritten as a lease before being moved out of the queue
 is no longer pending and is omitted from the waiter snapshot.
+`scheduler.first_admitted` lists each active keyed interactive job's `job_id`,
+`job_started_ms`, and `first_admitted_ms` on the pool clock (read-only, without
+pruning), so an external supervisor can tell whether a job has been admitted and
+when its interactive band expires.
 
 Publishers take their record's exclusive lifetime lock while the newly created
 file is still empty, then write the record without releasing that lock. Empty
@@ -221,10 +226,10 @@ Enqueue, dequeue (including gate or error reason), admission, and reclamation of
 dead waiters record identity, resources, and wait age. A request gated before it
 joins the queue records a `gated` event when its gate reason changes, rather than
 on every retry. A dequeue records that reason too, so continued gating does not
-repeat it. Request arrival time survives requeues. Admissions include the
-ordered/passing rule, free resources in each scope, and the oldest overtaken
-waiters with exception reasons or the actual CPU/memory slack bounds (legacy
-scalar checks include their permit size). Events are collected while admission
+repeat it. Request arrival time survives requeues. Admissions include whether
+an older request was still waiting (`rule`: `ordered` or `passing`), free
+resources in each scope, and the oldest overtaken waiters with the reason each
+was passed. Events are collected while admission
 is locked, then encoded and appended after the registrar is released. Concurrent
 writers can therefore append events in a different order from their decisions;
 use their timestamps and tickets to follow a request. An admission granted to a
@@ -283,49 +288,98 @@ remove a flight whose lock nobody holds when none of its files has changed for
 seven days. A flight with no `.prediction` goes after one hour instead: its
 holder was killed, failed, or produced nothing cacheable, so it carries nothing
 for the next build. The automatic collector removes these files at 200 a
-second, a fifth of its pace for everything else. A sweep while a disk runs low,
-one a build runs in the foreground, and an explicit `mbx gc` remove them at
-full speed.
+second, a fifth of its pace for everything else, so a first sweep of about
+250,000 files takes about 21 minutes. A sweep while a disk runs low, one a
+build runs in the foreground, and an explicit `mbx gc` remove them at full
+speed.
 
-When a compilation cannot fit, it queues before newer requests, so a large
-compilation still runs while other builds keep submitting small ones. Newer
-requests may use capacity a waiting request cannot use when it next becomes
-able to start, only when both CPU and memory fit the safe slack in every
-shared scope. The memory calculation rounds completion subsets up in 16 MiB
-units and subtracts their maximum rounding error; a calculation that exceeds
-the bounded subset bitset refuses the pass.
+The pool admits requests in one order, band by band: `interactive` priority,
+then `normal` (the land gate), then `low`. Within a band, a request that has
+waited 30 seconds goes first, oldest first; every
+other request goes in order of its predicted run time, shortest first, then by
+arrival. A request's prediction is the median of its class's last eight
+successful run times, kept in the memory ledger: a compile's crate, a link's
+binary and profile, a test binary's or a nextest test's name, a reservation's
+`--name`. A class with none takes the median of its kind's classes, and a
+request whose kind has no history goes after every predicted request of its
+band.
 
-Each axis's slack also counts what the other axis makes complete first. An
-older request short of memory starts only once completions free that
-shortfall. No set of completions frees it with fewer leases than the shortfall
-divided by the largest memory any of them holds, rounded up, and each of those
-leases frees at least the fewest cores any lease holding memory holds. Every
-set of completions that lets the older request start therefore frees at least
-that many cores, so a newer request may use that many of the cores free now
-without delaying it. Memory freed by the completions an older request short of
-cores waits for counts the same way. Both bounds are lower bounds on the room
-every such completion set leaves, so taking the larger of either and the
-single-axis slack keeps the guarantee. A build's ceiling counts cores only and
-gains nothing from memory, and a lease that holds memory but no cores, such as
-a memory-only reservation, makes the bound zero.
+An `interactive` request decays from its job's first admitted ask when it
+carries both a job identity (`MBX_SCHEDULER_JOB_ID`, `mbx reserve --job-id` or
+a reservation's `job_id`) and a job start (`MBX_SCHEDULER_JOB_STARTED_MS`,
+`mbx reserve --job-started` or a reservation's `job_started_ms`, in
+milliseconds since the Unix epoch). Before any request of that
+`(job_id, job_started_ms)` key is granted, the job keeps `interactive` even if
+it waited past a bound before its first ask. On the first grant carrying that
+key, mbx records `first_admitted_ms` in shared pool state beside leases and
+waiters; every later ask carrying the key is admitted as `interactive` within
+120 seconds of that first admission, as `normal` from 120 to 240 seconds, and
+as `low` after that. The record expires with the last lease or waiter carrying
+the key, so a later ask restarts the clock on its next grant. Without a
+`job_id`, an `interactive` request with `job_started_ms` decays by the same
+120 s and 240 s bounds from its job's start instead. The band is decided once,
+when the request asks, and kept while it waits; one without a job start
+(absent, or empty as cowshed sets it for every job that is not interactive, so
+a nested job never inherits its caller's clock) stays `interactive`. Only an
+`interactive` request reads its job identity or start, so a `normal` or `low`
+request never decays. A decayed request's decision rows carry
+`decayed: {from, to, elapsed_ms}`. A granted request's band no longer
+matters: nothing admitted is preempted. A version that does not know a band
+reads it as `low`.
 
-Within one scope this never delays an older request. When a request
-waits on its own build or container limit, the existing rule already lets
-other builds or containers start, which can rarely delay the waiting request
-after a pass. Cancelling a waiter or killing its process releases its queue
+A compiler or test process runs as many threads as it was charged for, so its
+request starts only when all of its cores fit. An
+[`mbx reserve`](#reserve-capacity-for-external-work) may start on fewer: as soon
+as one core is free, or as many as its minimum names (below), it gets as many
+of the cores it asked for as are free.
+Memory is charged whole either way, since a process's predicted peak does not
+shrink with its cores. A request that cannot start is passed by the requests
+behind it that can, so a large compilation never leaves cores idle that smaller
+work could use.
+
+Passing is bounded by age. Once a request has waited 30 seconds and still
+cannot start, the requests behind it in each scope it is short of wait
+until it has started: every request when it is short of the shared pool, and
+only the requests of its build or container when it is short of only that
+build's `-j` or that container's ceiling. A large compilation therefore starts
+once the pool has drained enough for it, however many small requests keep
+arriving. Cancelling a waiter or killing its process releases its queue
 position.
 
+A reservation may name a minimum: `mbx reserve --min N`, or `min` on a
+[served reservation](#serve-reservations-to-many-commands). Until it has
+waited 30 seconds (the pool's aging bound, which the reservations endpoint
+states as `aging_ms` in its `capabilities` answer), it starts only once that
+many of its cores are free, and then at once on as many of the cores it asked
+for as are free: `--cpus` stays a ceiling, not a target, and a grant never
+grows after it starts or is taken back. The minimum is cut to the cores of the
+smallest scope the reservation is charged in, so it never waits for cores no
+scope has, and a minimum of one is no minimum. While it gathers, it keeps its
+place in its band, and no request that asked after it or comes after it in the
+order starts if it is `low` or belongs to the reservation's party: the other
+reservations of the same `mbx reservations` server, which serves one Nx run,
+or, for an `mbx reserve` run inside an mbx Cargo build, that build's compiles,
+links and tests. Every other request passes it as it passes any request that
+cannot start, and so does a request that asked after it but sorts ahead of it
+and gathers toward a minimum of its own: two gathering reservations wait for
+each other only in the order, never both for each other. A Cargo build's
+compiles, links and tests carry that build's own id and nothing that names the
+server, so a served reservation holds back only its server's reservations and
+`low` work. At 30 seconds it starts on what is free, as a reservation without
+a minimum does. Its decision rows carry `min`, and an admission that started
+on fewer cores than its minimum carries `short_of_min: true`.
+
 Each admission attempt serves the whole queue. Whichever process takes the
-pool's lock admits, in queue order, every waiting request these rules admit,
+pool's lock admits, in that order, every waiting request these rules admit,
 not only its own. On macOS and Linux, waiters block on lease-directory changes:
 a release wakes admission scans, and a grant's rename wakes its holder. The
 watch is registered before rechecking admission, so a release cannot be lost
 between the check and the wait. Notifications never decide admission; the
-existing registrar and queue order do. A request therefore waits only for
-capacity, or behind an older request that does not fit yet. Requests
-from another container are left to that container's processes, since each
-container measures its own memory pressure, and a waiter from an older mbx
-keeps admitting only itself.
+registrar and these rules do. A request from another container is left to that
+container's processes, since each container measures its own memory pressure,
+but still takes its turn: the cores it could start on are left for its own
+process to claim. A waiter from an older mbx keeps admitting only itself, by
+its own rule.
 
 A jittered one-to-one-and-a-half-second recheck notices memory-pressure changes
 and refreshes normal-priority demand. Periodic waiters share admission passes
@@ -416,7 +470,7 @@ New wrappers still write the original weight and memory share for older readers;
 new records carry exact CPU and memory charges as well. Older mbx versions
 read the same single-number charge as today, including its cap at the writing
 process's own capacity; new versions read the exact cores and bytes. Upgrade
-all wrappers sharing the pool to get ordered admission.
+all wrappers sharing the pool to admit everything by one rule.
 
 Set `scheduler.pressure = false` (`MBX_SCHEDULER_PRESSURE=0`) to admit
 compilations on permits and memory estimates alone. Disabling the scheduler or
@@ -424,14 +478,13 @@ setting `scheduler.memory = "none"` also disables pressure control. If the
 pressure probes fail, scheduling falls back to the same permit and estimate
 checks.
 
-Use `scheduler.priority = "low"` (`MBX_SCHEDULER_PRIORITY=low`) for an editor's
-background check or CI on a shared machine. While normal-priority work is
-waiting, low-priority builds leave a quarter of each budget available for it,
-without withholding the whole CPU or memory budget.
-The shared pool leaves headroom for any normal-priority waiter. A container
-also leaves local CPU and memory headroom for normal-priority waiters in that
-same container; work queued elsewhere does not reduce its local ceiling.
-An already-reserved nextest slice does not yield a second time. Nextest run
+Use `scheduler.priority = "interactive"` (`MBX_SCHEDULER_PRIORITY=interactive`)
+for work a person or agent waits on, such as an agent's edit-feedback test,
+with `MBX_SCHEDULER_JOB_ID` and `MBX_SCHEDULER_JOB_STARTED_MS` set for its job,
+and `scheduler.priority = "low"` for an editor's background check or CI on a
+shared machine. A waiting request of a higher band goes before every one of a
+lower band, so lower-band work starts only on room no waiting higher-band
+request can use; with none waiting, it may use the whole budget. Nextest run
 reservations and their slices stay within the container's own CPU and memory
 ceilings, including when test history predicts greater resource use.
 
@@ -444,34 +497,105 @@ memory but does not run through mbx, such as a build in a VM or container:
 mbx reserve --memory 6GiB --cpus 4 -- ./run-windows-build-in-vm.sh
 ```
 
-CPU and memory requests reserve exactly their separate amounts; an omitted
-resource reserves zero of that resource. The command waits until both amounts
-fit, then a dedicated worker
-holds it until the external command exits. Killing the invoking `mbx reserve`
+`--cpus` is a maximum. The command starts as soon as one core is free (or its
+`--min` until it has waited 30 seconds), on as
+many of the cores it asked for as are free then, and the reservation holds
+those. Both `MBX_RESERVE_CPUS` and `MBX_RESERVED_CPUS` report the granted
+count. Memory is reserved exactly, and the command waits until all of it
+fits; an omitted resource reserves zero. Once the reservation is granted, a dedicated
+worker holds it until the external command exits. Killing the invoking `mbx reserve`
 process alone does not release capacity while that worker still waits for the
 command. On Unix the worker also stays alive through HUP, INT, QUIT and TERM,
 so ^C, a hangup, or a signal sent to the whole process group does not release
 capacity until the command itself has exited. A crashed worker does release its lease
 through the operating system.
-The command runs with `MBX_RESERVED_CPUS` set to the cores the reservation
-holds, so a runner can size its own workers from the lease instead of being
-given the number twice:
+For example, a runner can size its workers from its actual grant:
 
 ```sh
 mbx reserve --cpus 4 -- sh -c 'gradle --max-workers "$MBX_RESERVED_CPUS" test'
 ```
 
 A reservation that holds no cores, because `--cpus` is omitted or `0`, removes
-the variable, including one inherited from an enclosing reservation.
+both variables, including values inherited from an enclosing reservation.
 The command must wait for work it launches: detached background processes can
 outlive the reservation and are not covered after the command exits. That
 includes a nested `mbx reserve`: run by a command a reservation already covers,
 it runs its own command under the enclosing grant at once, without a lease of
-its own, instead of queueing behind capacity its enclosing reservation holds.
+its own, instead of queueing behind capacity its enclosing reservation holds;
+both variables report the smaller of its `--cpus` and the enclosing grant's
+count, or its `--cpus` when no enclosing grant names one.
 `--memory` is measured against `scheduler.memory`; omit it when memory
-scheduling is disabled. Use `--priority low` for background work that
-should yield at admission time to waiting normal-priority builds; an admitted
-reservation, like an admitted compiler, is never preempted.
+scheduling is disabled. Use `--priority interactive` with `--job-id` and
+`--job-started` for work someone waits on, and `--priority low` for background
+work that should go after waiting normal-priority work; an admitted
+reservation, like an admitted compiler, is never preempted or narrowed. `--grant-fd` tells a
+supervisor when the reservation gets its capacity; see
+[Tell a supervisor when work holds capacity](#tell-a-supervisor-when-work-holds-capacity).
+`--name nx:<workspace>:<task>` names the reservation's class: the pool records
+its run time under that name and orders it by the class's history. Without
+`--name`, a reservation is named `mbx reserve` and predicted by the median of
+the named classes. `--min N` names the fewest of its `--cpus` it starts on
+before it has waited 30 seconds; see
+[Machine-wide compile scheduling](#machine-wide-compile-scheduling).
+
+### Serve reservations to many commands
+
+`mbx reserve` spends a process, and the worker that holds its lease, on every
+reservation. A runner that starts many short external commands, such as an Nx
+run's tasks, starts `mbx reservations` once and asks it instead:
+
+```sh
+mbx reservations "$XDG_RUNTIME_DIR/reservations.sock"
+```
+
+mbx creates the socket readable and writable only by its user, prints
+`listening` on standard output once it accepts connections, and serves until
+its standard input closes, removing the socket as it exits. Start it with a
+pipe on its standard input whose write end only the starter holds, so the
+server, and every grant it serves, ends with the starter.
+
+A client connects and writes one JSON object per line:
+
+```text
+→ {"type":"reserve","id":1,"cpus":4,"priority":"low"}
+← {"type":"granted","id":1,"cpus":2}
+→ {"type":"release","id":1}
+```
+
+`reserve` asks for at most `cpus` cores at a `priority`, with an optional
+`memory` in bytes, an optional `name`, the class its run time is predicted
+by, an optional `job_id` and `job_started_ms`, and an optional `min`, the
+fewest of its cores it starts on before it has waited 30 seconds, and is
+admitted exactly as
+`mbx reserve --cpus --priority --memory --name --job-id --job-started --min`
+is: the same pool, the same order, and as many of its cores as are free once
+one is, or once its `min` are. Every reservation one server serves belongs to
+that server's party. The answer is `granted` with the cores the request
+holds, or `refused` with the pool's error, among them a `min` of 0, a `min`
+above `cpus`, after which the connection keeps serving.
+`release` gives a grant back, or withdraws a request that still waits; it has
+no answer. One connection may hold many grants under distinct ids, answered in
+the order the pool grants them, and an id is free again once released. Closing
+the connection releases every grant it holds and withdraws every request it has
+waiting, so a client that dies gives back what it had. A line that is not a
+request, a second live request under one id, or a release of an id the
+connection does not hold is answered `{"type":"error","error":"..."}`, and the
+connection is closed with the same effect.
+
+`{"type":"capabilities"}` is answered
+`{"type":"capabilities","test_gate":true,"aging_ms":30000}` by an mbx whose test
+runner asks a [test gate](#schedule-test-binaries) before it starts a nextest
+test, with `aging_ms` stating the pool's aging bound, which a `min` gathers for
+at most; an mbx that does not know the request answers an error and closes the
+connection.
+
+A served reservation runs no command, so mbx sets no `MBX_RESERVE_CPUS` and
+announces nothing on a grant descriptor: the client hands the granted count to
+the work it starts, as `mbx reserve` hands its command `MBX_RESERVE_CPUS`, and
+runs that work with `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`, so mbx
+builds inside it run under the grant instead of queueing beside it.
+`mbx reservations` refuses to start inside an enclosing reservation, and it
+serves only a Unix socket.
 
 ## Schedule test binaries
 
@@ -585,8 +709,23 @@ it starts mbx's runner and offers no way to pause it, so the wait counts as
 test time. The test can be reported as SLOW, and with `terminate-after` it can
 be killed before it starts. After one second of waiting, mbx writes a note to
 the test's stderr naming what holds the pool, which nextest shows beside the
-report. In that case, leave
-room in `terminate-after`, or lower nextest's `--test-threads`.
+report. In that case, leave room in `terminate-after`, or lower nextest's
+`--test-threads`. A supervisor outside nextest, such as one that stops a test
+run making no progress, can tell queued tests from running ones with a
+[grant descriptor](#tell-a-supervisor-when-work-holds-capacity).
+
+A supervisor that holds a reservation for a whole nextest run can admit its
+tests itself. With `MBX_TEST_GATE=<unix socket>` in the run's environment,
+mbx's runner connects to that socket before it starts each nextest test,
+after the pool has admitted the test where the pool admits tests, writes one
+line, `{"binary":"<NEXTEST_BINARY_ID>","test":"<NEXTEST_TEST_NAME>"}`, starts
+the test when the line `go` answers, and keeps the connection open until the
+test has exited, so the gate reads a test's end, or its death, as the
+connection's end. A gate that cannot be reached, that closes before it
+answers, or that answers anything else fails the test, naming the gate, and
+the test does not start. The test's own processes do not inherit the
+variable. The wait counts toward nextest's `slow-timeout` as a wait for
+permits does. Cargo test binaries, listings and doctests ask no gate.
 
 Builds a test starts, such as trybuild or compile-fail suites, are charged to
 the test's permits and run without taking permits of their own.
@@ -603,15 +742,59 @@ These run unscheduled:
 - test binaries run directly, without `cargo test` or `cargo nextest`
 - other test runners
 
+## Tell a supervisor when work holds capacity
+
+A supervisor that stops work making no progress cannot tell a process waiting
+for capacity from one that is running. A grant descriptor tells it: mbx writes
+one byte to the descriptor for each event, `g` when a hold of capacity begins
+and `r` when that hold is released.
+
+Set `MBX_GRANT_FD` to a descriptor number, open that descriptor for writing,
+and every admission mbx makes in the process tree announces itself there:
+compilers, each Cargo test binary or nextest test, and `mbx reserve` without
+`--grant-fd`. Each holder writes its own `g` and `r`, so a supervisor that
+counts them knows whether any of its processes holds capacity, and can run its
+clock only while one does:
+
+```sh
+MBX_GRANT_FD=5 mbx nextest run 5>"$SUPERVISOR_PIPE"
+```
+
+Every process in the tree inherits the descriptor, and work that runs under a
+grant, such as a test's own builds, makes no admissions of its own. mbx ignores
+the variable, logging why at debug level, when the descriptor is not open for
+writing, is standard input, output or error, or is not one the process
+inherited.
+
+`mbx reserve --grant-fd N` announces one reservation on descriptor `N` in
+place of `MBX_GRANT_FD`: `g` once capacity is granted, before the command
+starts, and `r` after the command exits. The command does not inherit `N`, and
+mbx closes it after `r`, so end of file without a `g` means mbx exited before
+it got capacity. A reservation nested in another is granted at once. mbx
+refuses a `--grant-fd` it cannot write to before it reserves anything, and runs
+the command only once `g` is written.
+
+A supervisor can also identify a queued request through the public activity
+snapshot above. Positive queue evidence requires `kind: "waiter"`, `live: true`,
+a recorded PID and ticket, and a positive `queue_position`. It must corroborate
+the PID against its own task's live process group or descendants, never match a
+name or infer queueing from silence. An abandoned row, a lease, an unavailable
+probe or missing PID is not evidence of admission waiting. Recheck the snapshot
+as work is admitted; the grant descriptor remains the capacity-hold signal.
+
+A holder killed by a signal writes no `r`. Its supervisor then counts a hold
+that never ends, and its clock keeps running as it would without a grant
+descriptor. Grant descriptors are a Unix interface.
+
 ## Choose the scope of a limit
 
-| Limit | Affects |
-| --- | --- |
-| `scheduler.cpus`, `scheduler.memory` | The shared compiler pool |
-| `scheduler.reserve_cpus` | CPU cores left outside that pool |
-| Cargo `-j` or `CARGO_BUILD_JOBS` | CPU cores one build may hold |
-| `scheduler.priority = "low"` | Whether a build yields to waiting normal-priority work |
-| `scheduler.tests = true` | Whether Cargo test binaries and nextest tests take permits |
+| Limit                                | Affects                                                    |
+| ------------------------------------ | ---------------------------------------------------------- |
+| `scheduler.cpus`, `scheduler.memory` | The shared compiler pool                                   |
+| `scheduler.reserve_cpus`             | CPU cores left outside that pool                           |
+| Cargo `-j` or `CARGO_BUILD_JOBS`     | CPU cores one build may hold                               |
+| `scheduler.priority`                 | Whether a build goes before or after other waiting work    |
+| `scheduler.tests = true`             | Whether Cargo test binaries and nextest tests take permits |
 
 A memory budget schedules work using measurements; it is not an operating-system
 memory limit. A compiler process can still exceed its estimate. For laptop

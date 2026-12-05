@@ -5,7 +5,7 @@
 
 Hold scheduler capacity while an external command runs.
 
-This is for work such as a VM, Docker build, or another compiler that consumes the same machine resources but does not run through mbx. It waits for the requested capacity, runs the command, and releases that capacity whenever the command or its mbx parent exits.
+This is for work such as a VM, Docker build, or another compiler that consumes the same machine resources but does not run through mbx. It waits for capacity, runs the command, and releases that capacity whenever the command or its mbx parent exits. `--cpus` is a maximum: the command starts on as many of those cores as are free, at least one, and reads that count from `MBX_RESERVE_CPUS`.
 
 `--memory` is charged against `scheduler.memory`, so it needs that setting to be enabled. Specify one or both resource flags, as in `mbx reserve --memory 6GiB --cpus 4 -- ./run-windows-build-in-vm.sh`.
 
@@ -13,9 +13,16 @@ This is for work such as a VM, Docker build, or another compiler that consumes t
 - **`<COMMAND>…`** — Command and arguments to run while capacity is reserved.
 
 ## Flags
-- **`--cpus <N>`** — CPU cores to hold while the command runs.
+- **`--cpus <N>`** — Most CPU cores to hold while the command runs. The pool may grant fewer, at least one, as soon as one is free (or `--min` are); the command reads the count it was granted from `MBX_RESERVE_CPUS`.
+- **`--min <N>`** — Fewest of its `--cpus` the command starts on, at least 1. Until the reservation has waited 30 seconds it waits for this many to be free, and no later `low` request starts ahead of it, nor, run inside an mbx Cargo build, a later compile, link or test of that build. Once it has waited 30 seconds it starts on what is free, as one without `--min` does.
 - **`--memory <SIZE>`** — Memory to hold from the configured scheduler budget.
-- **`--priority <PRIORITY>`** — Whether this reservation yields capacity to normal-priority builds.
+- **`--priority <PRIORITY>`** — Priority in the machine-wide pool: waiting `interactive` work goes first, then `normal` (the land gate), then `low`.
 
   **Default:** `normal`
+- **`--job-id <ID>`** — Identity of the job an `interactive` reservation runs for, paired with `--job-started` so its asks decay from the job's first admitted ask rather than its start.
+- **`--job-started <MS>`** — When the job an `interactive` reservation runs for started, in milliseconds since the Unix epoch. Paired with `--job-id`, the pair keys the job's first-admission clock; without `--job-id`, asked 120 seconds after it the reservation is admitted as `normal`, and 240 seconds after it as `low`.
+- **`--name <CLASS>`** — The class this reservation's run time is remembered and predicted by, such as `nx:<workspace>:<task>`: within a priority, the pool admits the requests predicted shortest first. Without one, the reservation is named `mbx reserve` and predicted by the median of the named classes.
+- **`--grant-fd <FD>`** — Descriptor to announce the reservation on: one byte, `g`, once capacity is granted, and `r` once it is released after the command.
+
+  mbx closes the descriptor after `r`, and the command never inherits it, so a reader sees end of file after `r`, or with no `g` when mbx exited before capacity was granted. The command starts only once `g` is written. A reservation nested in another is granted at once. For this reservation, the descriptor takes the place of an inherited `MBX_GRANT_FD`.
 - **`-h --help`** — Print help

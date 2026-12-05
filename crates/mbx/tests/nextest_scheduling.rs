@@ -9,13 +9,14 @@ mod unix {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::fs::{self, File};
+    use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::support;
 
@@ -146,6 +147,18 @@ mod unix {
         }
     }
 
+    /// `mbx reserve` with scheduling on, from a pool of `pool_cpus` cores and
+    /// no memory budget; the caller adds its options and command.
+    fn reserve(root: &Path, cache: &Path, pool_cpus: &str) -> Command {
+        let mut command = mbx(root);
+        command
+            .env("MBX_CACHE_DIR", cache)
+            .env("MBX_SCHEDULER", "1")
+            .env("MBX_SCHEDULER_CPUS", pool_cpus)
+            .env("MBX_SCHEDULER_MEMORY", "none")
+            .arg("reserve");
+        command
+    }
     struct Reservation {
         child: Option<support::WatchedChild>,
         release: PathBuf,
@@ -157,14 +170,9 @@ mod unix {
             let release = root.join(format!("{name}.release"));
             support::create_fifo(&release);
             let cpus = cpus.to_string();
-            let mut command = mbx(root);
+            let mut command = reserve(root, cache, &cpus);
             command
-                .env("MBX_CACHE_DIR", cache)
-                .env("MBX_SCHEDULER", "1")
-                .env("MBX_SCHEDULER_CPUS", &cpus)
-                .env("MBX_SCHEDULER_MEMORY", "none")
                 .args([
-                    "reserve",
                     "--cpus",
                     &cpus,
                     "--",
@@ -286,13 +294,9 @@ mod unix {
         let cache = temp.path().join("cache");
         // The enclosing reservation holds the whole pool, as a leaf reserving
         // its job's cores does; the command it runs reserves again.
-        let mut command = mbx(temp.path());
+        let mut command = reserve(temp.path(), &cache, "2");
         command
-            .env("MBX_CACHE_DIR", &cache)
-            .env("MBX_SCHEDULER", "1")
-            .env("MBX_SCHEDULER_CPUS", "2")
-            .env("MBX_SCHEDULER_MEMORY", "none")
-            .args(["reserve", "--cpus", "2", "--"])
+            .args(["--cpus", "2", "--"])
             .arg(env!("CARGO_BIN_EXE_mbx"))
             .args(["reserve", "--cpus", "1", "--priority", "low", "--"])
             .args(["sh", "-c", "exit 7"])
@@ -319,6 +323,338 @@ mod unix {
         );
         // The enclosing reserve exits only after its worker released its lease.
         assert_eq!(locked_lease_files(&cache), Vec::<PathBuf>::new());
+    }
+
+    /// `--cpus` is a maximum: the command reads the cores it was granted, and
+    /// a reservation nested in it reads its share of that grant.
+    #[test]
+    fn a_reservation_tells_its_command_the_cores_it_was_granted() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let output = reserve(temp.path(), &cache, "2")
+            .args(["--cpus", "8", "--", "sh", "-c"])
+            .arg(format!(
+                "echo \"$MBX_RESERVE_CPUS:$MBX_RESERVED_CPUS\"; '{0}' reserve --cpus 1 -- sh -c 'echo \"$MBX_RESERVE_CPUS:$MBX_RESERVED_CPUS\"'; '{0}' reserve --cpus 8 -- sh -c 'echo \"$MBX_RESERVE_CPUS:$MBX_RESERVED_CPUS\"'",
+                env!("CARGO_BIN_EXE_mbx")
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "2:2\n1:1\n2:2\n");
+    }
+
+    /// `mbx reservations` serves the pool `mbx reserve` reserves from, on a
+    /// socket only its user can open, for as long as its starter keeps its
+    /// standard input open; the starter's end releases every grant.
+    #[test]
+    fn the_reservation_server_grants_on_its_socket_until_its_starter_goes() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let socket = temp.path().join("r.sock");
+        let mut server = mbx(temp.path())
+            .env("MBX_CACHE_DIR", &cache)
+            .env("MBX_SCHEDULER", "1")
+            .env("MBX_SCHEDULER_CPUS", "2")
+            .env("MBX_SCHEDULER_MEMORY", "none")
+            .arg("reservations")
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said, "listening\n");
+        assert_eq!(
+            fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        client
+            .write_all(b"{\"type\":\"reserve\",\"id\":1,\"cpus\":3,\"priority\":\"low\"}\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(&client).read_line(&mut reply).unwrap();
+        // At most the pool's two cores, as `mbx reserve --cpus 3` would hold.
+        assert_eq!(reply, "{\"type\":\"granted\",\"id\":1,\"cpus\":2}\n");
+        assert_eq!(locked_lease_files(&cache).len(), 1);
+
+        // The client still holds its connection; the starter going ends it all.
+        drop(server.stdin.take());
+        let status = server.wait().unwrap();
+        assert!(status.success(), "mbx reservations exited with {status}");
+        assert!(!socket.exists(), "the server removes its socket");
+        assert_no_live_leases(&cache, "after the server's starter went");
+        drop(client);
+    }
+
+    /// The descriptor the grant tests name with `--grant-fd 5`, the one Nx's
+    /// bounded-exec executor names in `MBX_GRANT_FD`.
+    const GRANT_FD: i32 = 5;
+
+    /// Run by a reserved command: reports whether descriptor 5 reached it.
+    const REPORT_GRANT_FD: &str =
+        "if { true >&5; } 2>/dev/null; then echo inherited; else echo closed; fi";
+
+    /// Give `command` the write end of a fresh pipe as [`GRANT_FD`]. Returns
+    /// the read end and the test's own write end, which the caller drops once
+    /// the command has started, so that end of file means the command tree
+    /// closed every copy.
+    fn grant_pipe(command: &mut Command) -> (std::io::PipeReader, std::io::PipeWriter) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let source = writer.as_raw_fd();
+        // SAFETY: the hook runs between fork and exec and calls only fcntl and
+        // dup2, which are async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                // dup2 onto its own number would leave close-on-exec set.
+                let placed = if source == GRANT_FD {
+                    libc::fcntl(GRANT_FD, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(source, GRANT_FD)
+                };
+                if placed == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        (reader, writer)
+    }
+
+    /// Run `command` with the grant pipe as both [`GRANT_FD`] and standard
+    /// output, and return what the pipe carried: one pipe orders the grant
+    /// byte against the command's own output.
+    fn grant_and_output(mut command: Command) -> String {
+        let (mut reader, writer) = grant_pipe(&mut command);
+        command.stdout(writer.try_clone().unwrap());
+        let mut child = command.spawn().unwrap();
+        // Only the command tree's copies of the write end remain.
+        drop(command);
+        drop(writer);
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "reserve exited with {status}: {output:?}");
+        output
+    }
+
+    /// Wait until a request queues in the scheduler: its waiter record exists.
+    fn wait_for_queued_request(cache: &Path) {
+        support::wait_for_dir_entry(&cache.join("scheduler/waiters"));
+    }
+
+    /// Read the grant pipe one byte at a time on its own thread: each byte
+    /// arrives as `Some`, and end of file as `None`.
+    fn grant_events(mut reader: std::io::PipeReader) -> std::sync::mpsc::Receiver<Option<u8>> {
+        let (events, received) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut byte = [0; 1];
+            while reader.read(&mut byte).unwrap() == 1 {
+                if events.send(Some(byte[0])).is_err() {
+                    return;
+                }
+            }
+            // The test may have stopped listening.
+            let _ = events.send(None);
+        });
+        received
+    }
+
+    #[test]
+    fn a_reservation_announces_its_grant_and_release_around_its_command() {
+        // --grant-fd takes the place of an inherited descriptor, even the same one.
+        for inherited in [None, Some("5")] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut command = reserve(temp.path(), &temp.path().join("cache"), "2");
+            if let Some(fd) = inherited {
+                command.env("MBX_GRANT_FD", fd);
+            }
+            command
+                .args([
+                    "--cpus",
+                    "1",
+                    "--grant-fd",
+                    "5",
+                    "--",
+                    "sh",
+                    "-c",
+                    REPORT_GRANT_FD,
+                ])
+                .stderr(Stdio::null());
+            // One grant ahead of the command's output and one release after
+            // it; the command never holds the descriptor.
+            assert_eq!(
+                grant_and_output(command),
+                "gclosed\nr",
+                "MBX_GRANT_FD {inherited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_queued_reservation_announces_its_grant_only_once_capacity_frees() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let mut holder = Reservation::start(temp.path(), &cache, 1, "holder");
+        let mut command = reserve(temp.path(), &cache, "1");
+        command
+            .args(["--cpus", "1", "--grant-fd", "5", "--", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (reader, writer) = grant_pipe(&mut command);
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        drop(writer);
+        // The command runs until its input closes, also when an assertion fails.
+        let input = child.stdin.take();
+        let received = grant_events(reader);
+        let quiet = Duration::from_millis(500);
+        wait_for_queued_request(&cache);
+        assert_eq!(
+            received.recv_timeout(quiet),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the grant was announced while another reservation held the pool"
+        );
+        holder.release();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(b'g'))
+        );
+        // Held while the command runs: no release yet.
+        assert_eq!(
+            received.recv_timeout(quiet),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the hold ended before its command did"
+        );
+        drop(input);
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(b'r'))
+        );
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(None));
+        let status = child.wait().unwrap();
+        assert!(status.success(), "reserve exited with {status}");
+    }
+
+    #[test]
+    fn a_reservation_nested_in_another_announces_its_grant_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        // The enclosing reservation holds the whole pool and passes the
+        // descriptor through; the nested one runs under its grant at once.
+        let mut command = reserve(temp.path(), &temp.path().join("cache"), "2");
+        command
+            .args(["--cpus", "2", "--"])
+            .arg(env!("CARGO_BIN_EXE_mbx"))
+            .args(["reserve", "--cpus", "1", "--grant-fd", "5", "--"])
+            .args(["sh", "-c", REPORT_GRANT_FD])
+            .stderr(Stdio::null());
+        assert_eq!(grant_and_output(command), "gclosed\nr");
+    }
+
+    #[test]
+    fn a_reservation_announces_on_an_inherited_grant_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = reserve(temp.path(), &temp.path().join("cache"), "2");
+        command
+            .env("MBX_GRANT_FD", "5")
+            .args(["--cpus", "1", "--", "sh", "-c", REPORT_GRANT_FD])
+            .stderr(Stdio::null());
+        // The command inherits the descriptor, as every process in the tree does.
+        assert_eq!(grant_and_output(command), "ginherited\nr");
+    }
+
+    #[test]
+    fn each_nextest_test_announces_its_admission_on_an_inherited_grant_descriptor() {
+        if !nextest_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture");
+        fs::create_dir_all(&root).unwrap();
+        let cache = temp.path().join("shared-cache");
+        project(
+            &root,
+            "grant-inherited",
+            "#[test] fn first() {}\n#[test] fn second() {}\n",
+        );
+        prepare_nextest(&root, &cache);
+        // The whole pool is held, so each test's runner queues first.
+        let mut holder = Reservation::start(temp.path(), &cache, 2, "holder");
+        // mbx, then cargo, cargo-nextest and one mbx test runner per test:
+        // each inherits the descriptor and the variable naming it.
+        let mut run = nextest(&root, &cache);
+        run.env("MBX_GRANT_FD", "5").args(["run", "--offline"]);
+        let (reader, writer) = grant_pipe(&mut run);
+        let running = LoggedChild::spawn(&mut run, temp.path(), "granted-run");
+        drop(run);
+        drop(writer);
+        let received = grant_events(reader);
+        wait_for_queued_request(&cache);
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a queued test announced a grant"
+        );
+        holder.release();
+        let (status, output) = running.wait();
+        assert!(status.success(), "{output}");
+        // Every byte, until end of file or a quiet pipe.
+        let announced: Vec<u8> =
+            std::iter::from_fn(|| received.recv_timeout(Duration::from_secs(2)).ok().flatten())
+                .collect();
+        let shown = String::from_utf8_lossy(&announced);
+        let mut held = 0_i32;
+        for byte in &announced {
+            held += match byte {
+                b'g' => 1,
+                b'r' => -1,
+                _ => panic!("not a grant event in {shown:?}"),
+            };
+            assert!(held >= 0, "a release before its grant in {shown:?}");
+        }
+        assert_eq!(held, 0, "a grant never released in {shown:?}");
+        assert_eq!(
+            announced.len(),
+            4,
+            "one grant and one release per test: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_grant_descriptor_that_is_not_open_is_refused_before_reserving() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let mut command = reserve(temp.path(), &cache, "1");
+        command.args(["--cpus", "1", "--grant-fd", "5", "--", "echo", "ran"]);
+        // SAFETY: the hook runs between fork and exec and calls only close,
+        // which is async-signal-safe; descriptor 5 need not be open.
+        unsafe {
+            command.pre_exec(|| {
+                libc::close(GRANT_FD);
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(output.stdout.is_empty(), "{text}");
+        assert!(
+            text.contains("--grant-fd 5 is not an open file descriptor"),
+            "{text}"
+        );
+        assert_eq!(lease_files(&cache), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -499,7 +835,15 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
                 .args(["nextest", "run", "--offline"])
                 .args(extra);
             let child = LoggedChild::spawn(&mut run, temp.path(), name);
-            support::wait_for_path(&running);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !running.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !running.exists() {
+                fs::write(&release, "release").unwrap();
+                let (_, output) = child.wait(Duration::from_secs(5));
+                panic!("{name}: the test did not start within 20s:\n{output}");
+            }
             // Only the enclosing lease is held: the run took none of its own.
             let held = locked_lease_files(&cache);
             assert_eq!(held.len(), 1, "{name}: leases held: {held:?}");
@@ -507,7 +851,7 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             // directory shows the outer run's was not passed on.
             assert_eq!(fs::read_to_string(&running).unwrap(), "0|", "{name}");
             fs::write(&release, "release").unwrap();
-            let (status, output) = child.wait();
+            let (status, output) = child.wait(Duration::from_secs(20));
             assert!(status.success(), "{name}: {output}");
             assert!(
                 !output.contains("waiting for machine-wide scheduler capacity"),
@@ -672,7 +1016,7 @@ pub fn observe(name: &str, heavy: bool) {
         .unwrap();
         prepare_nextest(&root, &cache);
         let memory_path = cache.join("scheduler/memory.json");
-        let suite_ledger_before = fs::read(&memory_path).ok();
+        let suite_ledger_before = suite_history(&memory_path);
         let first = nextest(&root, &cache)
             .env("MBX_SCHEDULER_CPUS", "1")
             .env("MBX_TEST_WEIGHT_LOG", &history_log)
@@ -762,11 +1106,26 @@ pub fn observe(name: &str, heavy: bool) {
             heavy_weight > light_weight,
             "heavy={heavy_weight}, light={light_weight}"
         );
+        // The suite's memory history (peaks, CPU, samples) is cargo test's; a
+        // nextest run leaves it alone. Its run times are the pool's ordering
+        // history (docs/scheduling.md), kept per nextest test under `run_ms`.
         assert_eq!(
             suite_ledger_before,
-            fs::read(&memory_path).ok(),
-            "nextest runs must not update the suite ledger"
+            suite_history(&memory_path),
+            "nextest runs must not update the suite's memory history"
         );
+        let ledger: Value = serde_json::from_slice(&fs::read(&memory_path).unwrap()).unwrap();
+        let test_runs = ledger["run_ms"]["test"]
+            .as_object()
+            .unwrap_or_else(|| panic!("nextest recorded no test run times: {ledger}"));
+        for name in ["unit_heavy", "unit_light", "integration_light"] {
+            assert!(
+                test_runs
+                    .keys()
+                    .any(|class| class.contains(name) && class.ends_with("[nextest]")),
+                "no run time for nextest test {name}: {ledger}"
+            );
+        }
 
         let before_suite = history_files(&cache);
         let suite = mbx(&root)
@@ -801,6 +1160,13 @@ pub fn observe(name: &str, heavy: bool) {
         weight: u64,
     }
 
+    /// The memory ledger without its run times: the suite history a nextest
+    /// run must leave as it found it.
+    fn suite_history(path: &Path) -> Option<Value> {
+        let mut ledger: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        ledger.as_object_mut()?.remove("run_ms");
+        Some(ledger)
+    }
     fn read_observations(path: &Path) -> Vec<Observation> {
         fs::read_to_string(path)
             .unwrap()
@@ -1130,11 +1496,11 @@ pub fn observe(name: &str, heavy: bool) {
             !output.status.success(),
             "SIGTERM did not interrupt nextest"
         );
-        assert_no_live_leases(&cache, "after SIGTERM");
         assert!(
             locked_files_in(&run_pool).is_empty(),
-            "run pool still held leases after SIGTERM"
+            "test lease stayed live after SIGTERM"
         );
+        assert_no_live_leases(&cache, "after SIGTERM");
         cleanup_test_group.0 = None;
     }
 

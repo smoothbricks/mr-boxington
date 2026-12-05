@@ -137,17 +137,17 @@ The totals only grow, so a sampler can take the difference between two reads.
 Compare `since_unix_secs` too: a changed value means the ledger started over.
 Hits recorded before this object appeared are in `savings.compilations.hits`
 but in neither source.
-
 For repeated scheduler admission observation, request the activity-only projection:
 
 ```sh
 mbx stats --scheduler --json --activity
 ```
 
-This version 2 report contains only `version` and `scheduler.activity`; it omits
-store, savings, cache, sharing, memory estimates, calibration and historical
-summaries. It reads the same current lease and waiter records as the full
-report, without collecting store statistics or loading scheduler histories.
+This version 2 report contains only `version`, `scheduler.activity`, and
+`scheduler.first_admitted`; it omits store, savings, cache, sharing, memory
+estimates, calibration and historical summaries. It reads the same current
+lease, waiter, and first-admission records as the full report, without
+collecting store statistics or loading scheduler histories.
 The [activity fields and their evidence limits](/scheduling#machine-wide-compile-scheduling)
 are identical in both projections. `--activity` without both `--scheduler` and
 `--json` is a usage error. The existing full report remains version 1.
