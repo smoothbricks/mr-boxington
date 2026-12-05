@@ -180,6 +180,18 @@ native links are cached:
   `SystemVersion.plist`, and requires only the version.
 - On Windows, a host is refused when mbx cannot identify the MSVC toolset and
   Windows SDK versions, or cannot find both the VC and Universal CRT libraries.
+- On any host, a link a Nix wrapper shapes is refused: a `cc` that resolves
+  into `/nix/store` as a nixpkgs cc-wrapper, or any variable of the wrapper's
+  link families (`NIX_LDFLAGS`, `NIX_CFLAGS_LINK`, `NIX_CXXSTDLIB_LINK`,
+  `NIX_DYNAMIC_LINKER`, `NIX_HARDENING_ENABLE` and the rest, under any role or
+  target spelling). The wrapper adds link flags from them, and on macOS picks
+  an SDK of its own, none of which the key covers. A link with no wrapper in
+  it reads none of those variables, so they do not refuse it: a driver that
+  is no cc-wrapper, such as Xcode's `clang` or nixpkgs' `clang-unwrapped`,
+  whose `ld` is no bintools-wrapper, whether that is the absolute path
+  `-C link-arg=-fuse-ld=<path>` names or the `ld` the driver names for
+  `-print-prog-name=ld`. A `-fuse-ld` word still refuses, and so does a link
+  whose linker cannot be told.
 
 The same goes for a driver that names no linker or reports no version. mbx
 refuses these hosts rather than leaving the missing input out of the key: two
