@@ -2260,9 +2260,7 @@ fn gc_with_mode(
         // older ones unrooted before rooted, each class oldest-first. A store
         // never swept has no recent objects and one with no records roots
         // nothing; with neither this is exactly the LRU it was before.
-        objects.sort_by_cached_key(|entry| {
-            (recent(entry), rooted.contains(&entry.path), last_use(entry))
-        });
+        sort_for_eviction_by(&mut objects, &rooted, recent, last_use);
         let namers = result_namers(&cas, &results)?;
         let evicted = evict_objects(&objects, &rooted, &namers, live_bytes, max_bytes, |path| {
             let named = namers.get(path).map_or(&[][..], Vec::as_slice);
@@ -3958,9 +3956,28 @@ fn tree_bytes(root: &Path) -> u64 {
     bytes
 }
 
+fn sort_for_eviction_by(
+    objects: &mut [Entry],
+    rooted: &HashSet<PathBuf>,
+    recent: impl Fn(&Entry) -> bool,
+    last_use: impl Fn(&Entry) -> SystemTime,
+) {
+    objects.sort_by_cached_key(|entry| {
+        (recent(entry), rooted.contains(&entry.path), last_use(entry))
+    });
+}
+
+#[cfg(test)]
+fn sort_for_eviction(objects: &mut [Entry], rooted: &HashSet<PathBuf>) {
+    sort_for_eviction_by(objects, rooted, |_| false, |entry| entry.used);
+}
+
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod store_laws;
 
 /// [`write_atomic`] without the sync: for records every build rewrites and
 /// that a torn or missing file only makes one build older.
