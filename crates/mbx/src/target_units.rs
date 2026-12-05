@@ -424,6 +424,9 @@ impl Moved {
     pub(crate) fn remove(self, ledger: &mut Ledger) -> UnitOutcome {
         let mut outcome = self.outcome;
         for (profile, units, reasons) in self.profiles {
+            // Removing `.mbx-removing-*` from `profile` updates `profile`'s
+            // own mtime; restore it so GC's deletion never looks like a build.
+            let _writes = (!self.dry_run).then(|| PreserveWrites::directory(&profile));
             // Counted, because the caller measured the view before this pass
             // and would otherwise weigh bytes already gone against the budget.
             outcome
@@ -540,51 +543,59 @@ struct PreserveWrites(Vec<(std::fs::File, PathBuf, SystemTime)>);
 
 impl PreserveWrites {
     fn new(profile: &Path) -> Self {
+        Self::paths([
+            profile.to_path_buf(),
+            profile.join("build"),
+            profile.join("incremental"),
+        ])
+    }
+
+    fn directory(profile: &Path) -> Self {
+        Self::paths([profile.to_path_buf()])
+    }
+
+    fn paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         Self(
             // Cleanup changes these parents. deps/.fingerprint are removed
             // whole.
-            [
-                profile.to_path_buf(),
-                profile.join("build"),
-                profile.join("incremental"),
-            ]
-            .into_iter()
-            .filter_map(|path| {
-                // Child links can belong to another checkout. Never open their
-                // destinations for timestamp restoration.
-                if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
-                    return None;
-                }
-                #[cfg(unix)]
-                let directory = {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                        .open(&path)
-                };
-                #[cfg(windows)]
-                let directory = {
-                    use std::os::windows::fs::OpenOptionsExt as _;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-                        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    // Child links can belong to another checkout. Never open their
+                    // destinations for timestamp restoration.
+                    if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
+                        return None;
+                    }
+                    #[cfg(unix)]
+                    let directory = {
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                            .open(&path)
                     };
-                    std::fs::OpenOptions::new()
-                        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(&path)
-                };
-                #[cfg(not(any(unix, windows)))]
-                let directory = std::fs::File::open(&path);
-                let directory = directory.ok()?;
-                let metadata = directory.metadata().ok()?;
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return None;
-                }
-                Some((directory, path, metadata.modified().ok()?))
-            })
-            .collect(),
+                    #[cfg(windows)]
+                    let directory = {
+                        use std::os::windows::fs::OpenOptionsExt as _;
+                        use windows_sys::Win32::Storage::FileSystem::{
+                            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                            FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+                        };
+                        std::fs::OpenOptions::new()
+                            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(&path)
+                    };
+                    #[cfg(not(any(unix, windows)))]
+                    let directory = std::fs::File::open(&path);
+                    let directory = directory.ok()?;
+                    let metadata = directory.metadata().ok()?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        return None;
+                    }
+                    Some((directory, path, metadata.modified().ok()?))
+                })
+                .collect(),
         )
     }
 }
