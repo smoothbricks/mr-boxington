@@ -21,6 +21,9 @@ tempfile = "3"
 toml = "1.1"
 filetime = "0.2"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 

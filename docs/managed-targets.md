@@ -407,15 +407,19 @@ that warning to the next build's report. Instead it writes it to
 that log afresh.
 
 Removing a target directory never removes cached compilations from the store.
-When the store itself must shrink, compilations no live checkout uses go
-first. That includes compilations of a registry dependency version that no live
-checkout's `Cargo.lock` names any more: after `cargo update`, the replaced
-versions stop being protected at the next sweep. Build-script runs, compilations
-that also read your own sources, and C or C++ files compiled from outside the
-registry keep their protection. A checkout whose `Cargo.lock` mbx cannot read
-keeps everything its builds recorded. A live checkout's other
-compilations go only when that is not enough to bring the store within its
-budget or relieve a short cache disk, and losing one costs a recompile.
+When the store itself must shrink, compilations stored or used since the last
+sweep finished go last, whichever checkout built them: another checkout of the
+same task rebuilding an invocation leaves the earlier build named by no
+checkout, and a result stored minutes ago is the likeliest to be asked for
+again. Of the older compilations, those no live checkout uses go first —
+including compilations of a registry dependency version that no live checkout's
+`Cargo.lock` names any more (build-script runs, compilations that also read
+your own sources, and C or C++ files compiled from outside the registry keep
+their protection; a checkout whose `Cargo.lock` mbx cannot read keeps everything
+its builds recorded). A live checkout's other older compilations go only when
+that is not enough to bring the store within its budget or relieve a short
+cache disk. Each group goes least recently used first, a hit counting as a use
+of the whole result, and losing one costs a recompile.
 
 This changes only the order. Nothing is removed while the store fits its
 budget, and switching back to an earlier lockfile still restores whatever has
@@ -687,9 +691,10 @@ is always bounded. To stop creating managed targets, see
 
 Object eviction prefers abandoned checkout data and then the objects builds
 used longest ago. mbx records a use when a build restores an object, at most
-once a day per object, so the order is to the day and does not depend on the
-filesystem's access-time settings. A poor choice costs a recompile, not
-correctness.
+once a day per object, and when it stores one, so an object published by
+cloning a file with an old access time does not rank by its source's. The
+order is to the day and does not depend on the filesystem's access-time
+settings. A poor choice costs a recompile, not correctness.
 
 The action-store budget covers action objects and results. Prediction data,
 checkout records, and temporary downloads add overhead.

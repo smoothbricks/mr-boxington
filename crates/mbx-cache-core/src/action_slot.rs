@@ -47,47 +47,30 @@ impl ActionSlot {
         nonblocking: bool,
         opened: &mut impl FnMut(),
     ) -> io::Result<Option<Self>> {
-        for _ in 0..64 {
-            // Linux NFS implements flock with fcntl locks, which require a
-            // writable descriptor for an exclusive lock.
-            let file = match OpenOptions::new().read(true).write(true).open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Some(Self {
-                        path: path.into(),
-                        file: None,
-                    }));
-                }
-                Err(error) => return Err(error),
-            };
+        // Linux NFS implements flock with fcntl locks, which require a
+        // writable descriptor for an exclusive lock.
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let lock = |file: &File| {
+            if nonblocking {
+                file.try_lock().map_err(io::Error::from)
+            } else {
+                file.lock()
+            }
+        };
+        let mut opened = || {
             opened();
             #[cfg(test)]
             tests::record_opened();
-            if nonblocking {
-                match file.try_lock() {
-                    Ok(()) => {}
-                    Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-                    Err(std::fs::TryLockError::Error(error)) => return Err(error),
-                }
-            } else {
-                file.lock()?;
-            }
-            let locked = Handle::from_file(file.try_clone()?)?;
-            match Handle::from_path(path) {
-                Ok(current) if current == locked => {
-                    return Ok(Some(Self {
-                        path: path.into(),
-                        file: Some(file),
-                    }));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+        };
+        match lock_current(path, &options, lock, &mut opened) {
+            Ok(file) => Ok(Some(Self {
+                path: path.into(),
+                file,
+            })),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
         }
-        Err(io::Error::other(
-            "action record kept changing while claiming it",
-        ))
     }
 
     /// Whether there was no record at the pathname.
@@ -169,6 +152,42 @@ impl Drop for ActionSlot {
             let _ = file.unlock();
         }
     }
+}
+
+/// Open `path` with `options`, lock it with `lock`, and return the file once
+/// the lock is on the inode the pathname still names: a writer can replace or
+/// remove the file between the open and the lock. `None` when nothing is at
+/// the pathname. A `lock` that does not wait answers a held lock as
+/// [`io::ErrorKind::WouldBlock`].
+///
+/// The lock is the kernel's (flock on Unix, LockFileEx on Windows), so it is
+/// released when the descriptor closes, a process that dies included.
+pub(crate) fn lock_current(
+    path: &Path,
+    options: &OpenOptions,
+    lock: impl Fn(&File) -> io::Result<()>,
+    opened: &mut impl FnMut(),
+) -> io::Result<Option<File>> {
+    for _ in 0..64 {
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        opened();
+        lock(&file)?;
+        let locked = Handle::from_file(file.try_clone()?)?;
+        match Handle::from_path(path) {
+            Ok(current) if current == locked => return Ok(Some(file)),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} kept changing while locking it",
+        path.display()
+    )))
 }
 
 #[cfg(test)]

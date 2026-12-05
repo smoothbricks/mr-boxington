@@ -20,8 +20,8 @@
 //! waits for them itself.
 
 use crate::{
-    ActionDiagnostic, BlobPackLimits, BlobSource, BlobUpload, CacheDigest, RemoteActionResult,
-    RemoteCacheClient, is_remote_unreachable,
+    ActionDiagnostic, BlobLease, BlobPackLimits, BlobSource, BlobUpload, CacheDigest,
+    RemoteActionResult, RemoteCacheClient, is_remote_unreachable,
     reachability::{failed_as_unreachable, was_unsent_after_a_failed_request},
     was_skipped_as_unreachable,
 };
@@ -77,11 +77,27 @@ pub(crate) struct ConnectionUploads {
     action_diagnostic: Option<(String, Option<String>, ActionDiagnostic)>,
     /// A bypass reason still waiting for the compiler run it describes.
     bypass: Option<String>,
+    /// The blobs this connection stored and has not yet published a result
+    /// for, each held against the sweep by its lease. They go when the result
+    /// is published or the connection ends.
+    leases: BTreeMap<CacheDigest, BlobLease>,
 }
 
 impl ConnectionUploads {
     fn record(&mut self, ticket: UploadTicket) {
         self.tickets.push(ticket);
+    }
+
+    /// Hold the lease on a blob this connection stored until it publishes.
+    pub(crate) fn hold_lease(&mut self, digest: CacheDigest, lease: BlobLease) {
+        self.leases.insert(digest, lease);
+    }
+
+    /// Release every lease: the connection published the result naming its
+    /// blobs, or tried to. A shim stores one compilation's blobs and then
+    /// publishes its result over one connection.
+    pub(crate) fn release_leases(&mut self) {
+        self.leases.clear();
     }
 
     fn prerequisites(&self) -> Vec<UploadTicket> {
