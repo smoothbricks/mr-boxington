@@ -27,17 +27,13 @@ fn compiler_pins_name_a_toolchain_rustc_and_nothing_else() {
 #[test]
 fn compiler_identity_hashes_sysroot_codegen_backends() {
     let directory = tempfile::tempdir().unwrap();
-    let bin = directory.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let rustc = bin.join("rustc");
-    std::fs::write(&rustc, "compiler").unwrap();
     let rustlib = directory.path().join("lib/rustlib");
     let backends = rustlib.join("aarch64-apple-darwin/codegen-backends");
     // Another target's backends are never loaded, so they stay out.
     let other = rustlib.join("x86_64-pc-windows-msvc/codegen-backends");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("librustc_codegen_other.dll"), "unused").unwrap();
-    let probe = || codegen_backends(rustc.as_os_str(), "aarch64-apple-darwin").unwrap();
+    let probe = || codegen_backends(Some(directory.path()), "aarch64-apple-darwin").unwrap();
 
     let (absent, identity) = probe();
     assert!(identity.is_empty());
@@ -722,7 +718,7 @@ fn parses_verbose_rustc_identity() {
 #[test]
 fn mappings_do_not_duplicate_home_placeholders() {
     let directory = tempfile::tempdir().unwrap();
-    let mappings = path_mappings(directory.path(), None, None);
+    let mappings = path_mappings(directory.path(), None, None, None);
     let placeholders = mappings
         .iter()
         .map(|mapping| &mapping.placeholder)
@@ -730,12 +726,493 @@ fn mappings_do_not_duplicate_home_placeholders() {
     assert_eq!(placeholders.len(), mappings.len());
 }
 
+fn sysroot_action_context(working_dir: &Path, mappings: Vec<PathMapping>) -> ActionContext {
+    ActionContext {
+        compiler: CompilerIdentity {
+            toolchain: "1.97.0".into(),
+            rustc_version: "rustc 1.97.0; commit-hash: abc".into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            driver: None,
+            toolchain_parts: None,
+        },
+        working_dir: working_dir.to_path_buf(),
+        path_mappings: mappings,
+        environment: BTreeMap::new(),
+        portable_environment: BTreeSet::new(),
+        inputs: vec![ActionInput {
+            path: working_dir.join("lib.rs"),
+            digest: CacheDigest::blake3(b"pub fn fixture() {}\n"),
+        }],
+    }
+}
+
+/// A toolchain linked into a profile (a Nix profile) is keyed where
+/// rustc finds its sysroot, the toolchain behind the profile, whose paths Cargo
+/// names `-Zbuild-std` sources by, whether Cargo runs a bare `rustc` found
+/// through the profile on `PATH` or the profile's own link; a compiler that
+/// shows no toolchain of its own keeps the root it reported.
+#[cfg(unix)]
+#[test]
+fn the_default_sysroot_is_the_toolchain_the_compiler_resolves_into() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let join = root.join("nix/store/rust-nightly");
+    let profile = root.join("nix/store/nix-profile");
+    let core = Path::new("lib/rustlib/src/rust/library/core/src/lib.rs");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(join.join("bin")).unwrap();
+    std::fs::create_dir_all(join.join(core).parent().unwrap()).unwrap();
+    std::fs::write(join.join("bin/rustc"), "compiler").unwrap();
+    std::fs::write(join.join(core), "pub fn fixture() {}\n").unwrap();
+    std::fs::create_dir_all(profile.join("bin")).unwrap();
+    std::fs::create_dir_all(profile.join("lib/rustlib")).unwrap();
+    symlink(join.join("bin/rustc"), profile.join("bin/rustc")).unwrap();
+    symlink(
+        join.join("lib/rustlib/src"),
+        profile.join("lib/rustlib/src"),
+    )
+    .unwrap();
+    let proxy = root.join("cargo/bin/rustc");
+    std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+    std::fs::write(&proxy, "proxy").unwrap();
+    let reported = root.join("toolchains/reported");
+
+    let linked = profile.join("bin/rustc");
+    let own = join.join("bin/rustc");
+    for (name, executable, expected) in [
+        ("a profile's link into the toolchain", &linked, &join),
+        ("a toolchain's own rustc", &own, &join),
+        ("a proxy that shows no sysroot", &proxy, &reported),
+    ] {
+        assert_eq!(
+            &default_sysroot(executable, reported.clone()),
+            expected,
+            "{name}"
+        );
+    }
+
+    // The build-std sources Cargo names beneath that toolchain are keyed
+    // beneath its placeholder.
+    let mapping = default_sysroot_mapping(default_sysroot(&linked, reported)).unwrap();
+    let mappings = path_mappings_with_env(&workspace, None, None, Some(&mapping), |_| None);
+    let source = join.join(core);
+    assert!(
+        normalize_mapped_path(&source, &workspace, &mappings)
+            .unwrap()
+            .starts_with(&format!("${{{}}}/", mapping.placeholder)),
+        "{} is keyed beneath {}",
+        source.display(),
+        mapping.root.display()
+    );
+    let invocation = RustcInvocation::parse(&[
+        "--crate-name=core".into(),
+        "--crate-type=lib".into(),
+        "--emit=dep-info,metadata,link".into(),
+        "--out-dir=target".into(),
+        "-Zforce-unstable-if-unmarked".into(),
+        source.into_os_string(),
+    ])
+    .unwrap();
+    assert!(
+        invocation
+            .invocation_digest(&sysroot_action_context(&workspace, mappings))
+            .is_ok()
+    );
+}
+#[cfg(unix)]
+#[test]
+fn selected_default_sysroot_maps_aliases_archives_and_keys_installations_by_their_parts() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let physical = root.join("nix/store/first-rustc");
+    let library = Path::new("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(physical.join("bin")).unwrap();
+    std::fs::create_dir_all(physical.join(library)).unwrap();
+    std::fs::write(workspace.join("lib.rs"), "pub fn fixture() {}\n").unwrap();
+    std::fs::write(physical.join("bin/rustc"), "compiler").unwrap();
+    let archive = physical.join(library).join("libfixture.a");
+    std::fs::write(&archive, b"archive").unwrap();
+    let selected = root.join("selected-toolchain");
+    symlink(&physical, &selected).unwrap();
+    let discovered_root = compiler_sysroot(selected.join("bin/rustc").as_os_str()).unwrap();
+    let mapping = default_sysroot_mapping(discovered_root.canonicalize().unwrap()).unwrap();
+    assert_eq!(mapping.root, physical, "restores use the physical root");
+
+    let invocation = |sysroot: &Path| {
+        RustcInvocation::parse(&[
+            "--crate-name=fixture".into(),
+            "--crate-type=lib".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "--out-dir=target".into(),
+            format!("--sysroot={}", sysroot.display()).into(),
+            format!("-Lnative={}", sysroot.join(library).display()).into(),
+            "-lstatic=fixture".into(),
+            "lib.rs".into(),
+        ])
+        .unwrap()
+    };
+    let dep_info = RustcDepInfo::parse("target/fixture.d: lib.rs\n").unwrap();
+    let before = path_mappings_with_env(&workspace, None, None, None, |_| None);
+    assert!(matches!(
+        invocation(&physical)
+            .invocation_digest(&sysroot_action_context(&workspace, before.clone())),
+        Err(BypassReason::UnmappedAbsolutePath(_))
+    ));
+    assert_eq!(
+        invocation(&physical).discover_inputs_with_mappings(
+            &dep_info,
+            &workspace,
+            &before,
+            &mbx_cache_core::NoFileDigestCache,
+        ),
+        Err(BypassReason::UnsupportedSearchPath("native".into()))
+    );
+
+    let mappings = path_mappings_with_env(&workspace, None, None, Some(&mapping), |_| None);
+    // The key carries what the toolchain is, its parts, not where it sits.
+    let action = |sysroot: &Path, mappings: Vec<PathMapping>, parts: &[u8], version: &str| {
+        let invocation = invocation(sysroot);
+        let discovered = invocation
+            .discover_inputs_with_mappings(
+                &dep_info,
+                &workspace,
+                &mappings,
+                &mbx_cache_core::NoFileDigestCache,
+            )
+            .unwrap();
+        assert!(discovered.inputs.iter().any(|input| {
+            input.path.file_name() == Some(OsStr::new("libfixture.a"))
+                && input.digest == CacheDigest::blake3(b"archive")
+        }));
+        let mut context = sysroot_action_context(&workspace, mappings);
+        context.compiler.toolchain_parts = Some(CacheDigest::blake3(parts));
+        context.compiler.rustc_version = version.into();
+        discovered.apply_to(&mut context).unwrap();
+        invocation.action(context).unwrap()
+    };
+    let version = "rustc 1.97.0; commit-hash: abc";
+    let physical_action = action(&physical, mappings.clone(), b"parts", version);
+    assert_eq!(
+        physical_action,
+        action(&selected, mappings.clone(), b"parts", version)
+    );
+    assert!(
+        String::from_utf8_lossy(&physical_action.bytes)
+            .contains(&format!("${{{}}}/", mapping.placeholder))
+    );
+    assert!(normalize_mapped_path(&root.join("custom-sysroot"), &workspace, &mappings).is_err());
+
+    // Another installation of the same parts keys alike, wherever it sits.
+    let other = root.join("nix/store/second-rustc");
+    std::fs::create_dir_all(other.join(library)).unwrap();
+    std::fs::write(other.join(library).join("libfixture.a"), b"archive").unwrap();
+    let other_mapping = default_sysroot_mapping(other.canonicalize().unwrap()).unwrap();
+    let other_mappings =
+        path_mappings_with_env(&workspace, None, None, Some(&other_mapping), |_| None);
+    assert_eq!(
+        physical_action.digest,
+        action(&other, other_mappings, b"parts", version).digest
+    );
+
+    // Other parts, or other version text, key apart.
+    assert_ne!(
+        physical_action.digest,
+        action(&physical, mappings.clone(), b"other parts", version).digest
+    );
+    assert_ne!(
+        physical_action.digest,
+        action(
+            &physical,
+            mappings,
+            b"parts",
+            "rustc 1.97.0; commit-hash: def"
+        )
+        .digest
+    );
+}
+
+/// A compilation for a target is keyed by the compiler, its driver and what
+/// the sysroot holds for that target. Two joins that differ only in another
+/// target's standard library, as a base shell and a cross shell of one
+/// nightly do, are one toolchain for it, links into one store path or copies
+/// alike; a different compiler, driver, standard library or target
+/// specification for the target is another. The pins cover every file read,
+/// and stop holding when one changes.
+#[cfg(unix)]
+#[test]
+fn toolchain_parts_are_the_compiler_its_driver_and_the_target_directory() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let rust_std = root.join("nix/store/rust-std-wasm32/lib");
+    std::fs::create_dir_all(&rust_std).unwrap();
+    std::fs::write(rust_std.join("libstd-fixture.rlib"), "std").unwrap();
+    #[derive(Clone, Copy)]
+    struct Join<'a> {
+        compiler: &'a str,
+        driver: &'a str,
+        std: Option<&'a str>,
+        specification: Option<&'a str>,
+        musl: bool,
+        linked_driver: bool,
+    }
+    let base = Join {
+        compiler: "rustc",
+        driver: "driver",
+        std: None,
+        specification: None,
+        musl: false,
+        linked_driver: false,
+    };
+    let join = |name: &str, spec: Join<'_>| {
+        let sysroot = root.join("nix/store").join(name);
+        let target = sysroot.join("lib/rustlib/wasm32-unknown-unknown");
+        let wasm = target.join("lib");
+        std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+        std::fs::create_dir_all(wasm.join("self-contained")).unwrap();
+        std::fs::write(sysroot.join("bin/rustc"), spec.compiler).unwrap();
+        let driver = sysroot.join("lib/librustc_driver-fixture.so");
+        if spec.linked_driver {
+            // As a profile holds it: a link to the file in another store path.
+            let elsewhere = root.join("nix/store").join(format!("{name}-driver.so"));
+            std::fs::write(&elsewhere, spec.driver).unwrap();
+            symlink(elsewhere, driver).unwrap();
+        } else {
+            std::fs::write(driver, spec.driver).unwrap();
+        }
+        std::fs::write(wasm.join("self-contained/crt1.o"), "crt").unwrap();
+        match spec.std {
+            // As Nix joins it: the file links into the rust-std store path.
+            None => symlink(
+                rust_std.join("libstd-fixture.rlib"),
+                wasm.join("libstd-fixture.rlib"),
+            )
+            .unwrap(),
+            Some(std) => std::fs::write(wasm.join("libstd-fixture.rlib"), std).unwrap(),
+        }
+        if let Some(specification) = spec.specification {
+            std::fs::write(target.join("target.json"), specification).unwrap();
+        }
+        if spec.musl {
+            let musl = sysroot.join("lib/rustlib/x86_64-unknown-linux-musl/lib");
+            std::fs::create_dir_all(&musl).unwrap();
+            std::fs::write(musl.join("libstd-fixture.rlib"), "musl std").unwrap();
+        }
+        hash_toolchain_parts(
+            &sysroot,
+            &sysroot.join("bin/rustc"),
+            "wasm32-unknown-unknown",
+            &mbx_cache_core::NoFileDigestCache,
+        )
+        .unwrap()
+    };
+    let (parts, pins) = join("base", base);
+    for (name, same) in [
+        (
+            "another target's std",
+            join("cross", Join { musl: true, ..base }),
+        ),
+        (
+            "a linked driver",
+            join(
+                "linked-driver",
+                Join {
+                    linked_driver: true,
+                    ..base
+                },
+            ),
+        ),
+        (
+            "a copy of the std",
+            join(
+                "copy",
+                Join {
+                    std: Some("std"),
+                    ..base
+                },
+            ),
+        ),
+    ] {
+        assert_eq!(parts, same.0, "{name} must not change the key");
+    }
+    for (name, other) in [
+        (
+            "compiler",
+            join(
+                "compiler",
+                Join {
+                    compiler: "other rustc",
+                    ..base
+                },
+            ),
+        ),
+        (
+            "driver",
+            join(
+                "driver",
+                Join {
+                    driver: "other driver",
+                    ..base
+                },
+            ),
+        ),
+        (
+            "std",
+            join(
+                "std",
+                Join {
+                    std: Some("other std"),
+                    ..base
+                },
+            ),
+        ),
+        (
+            "target specification",
+            join(
+                "specified",
+                Join {
+                    specification: Some("{}"),
+                    ..base
+                },
+            ),
+        ),
+    ] {
+        assert_ne!(parts, other.0, "a different {name} must change the key");
+    }
+
+    assert!(pins.iter().all(PinnedFile::holds));
+    let crt =
+        root.join("nix/store/base/lib/rustlib/wasm32-unknown-unknown/lib/self-contained/crt1.o");
+    assert!(pins.iter().any(|pin| pin.path == crt));
+    std::fs::write(&crt, "another crt").unwrap();
+    assert!(
+        !pins.iter().all(PinnedFile::holds),
+        "a changed file the parts read must invalidate them"
+    );
+}
+
+/// rustc looks a target's files up by the target's name, and a target
+/// specification's by the stem of its file.
+#[test]
+fn a_target_specification_names_its_directory_by_its_stem() {
+    assert_eq!(
+        target_directory_name("wasm32-unknown-unknown"),
+        "wasm32-unknown-unknown"
+    );
+    assert_eq!(
+        target_directory_name("specs/thumb-custom.json"),
+        "thumb-custom"
+    );
+}
+
+#[test]
+fn covered_default_sysroots_keep_existing_action_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for sysroot in [
+        home.join(".rustup/toolchains/stable"),
+        home.join("toolchains/custom"),
+    ] {
+        std::fs::create_dir_all(&sysroot).unwrap();
+        let mapping = default_sysroot_mapping(sysroot.canonicalize().unwrap()).unwrap();
+        let environment = |name: &str| match name {
+            "HOME" => Some(home.as_os_str().to_owned()),
+            _ => None,
+        };
+        let before = path_mappings_with_env(&workspace, None, None, None, environment);
+        let after = path_mappings_with_env(&workspace, None, None, Some(&mapping), environment);
+        assert_eq!(
+            before, after,
+            "existing semantic mappings must be unchanged"
+        );
+        let invocation = RustcInvocation::parse(&[
+            "--crate-type=lib".into(),
+            "--emit=dep-info,metadata".into(),
+            "--out-dir=target".into(),
+            format!("--sysroot={}", sysroot.display()).into(),
+            "lib.rs".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            invocation
+                .action(sysroot_action_context(&workspace, before))
+                .unwrap()
+                .bytes,
+            invocation
+                .action(sysroot_action_context(&workspace, after))
+                .unwrap()
+                .bytes,
+            "adding the selected default root must not churn an existing action key"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn covered_physical_sysroot_keeps_existing_rustup_alias_action_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    let physical_rustup = root.join("toolchains");
+    let sysroot = physical_rustup.join("stable");
+    let rustup = home.join(".rustup");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&sysroot).unwrap();
+    symlink(&physical_rustup, &rustup).unwrap();
+    let mapping = default_sysroot_mapping(sysroot.canonicalize().unwrap()).unwrap();
+    let environment = |name: &str| match name {
+        "HOME" => Some(home.as_os_str().to_owned()),
+        "RUSTUP_HOME" => Some(rustup.as_os_str().to_owned()),
+        _ => None,
+    };
+    let before = path_mappings_with_env(&workspace, None, None, None, environment);
+    let after = path_mappings_with_env(&workspace, None, None, Some(&mapping), environment);
+    assert_eq!(
+        before, after,
+        "a physical root already covered through rustup is not new"
+    );
+    let invocation = RustcInvocation::parse(&[
+        "--crate-type=lib".into(),
+        "--emit=dep-info,metadata".into(),
+        "--out-dir=target".into(),
+        format!("--sysroot={}", sysroot.display()).into(),
+        "lib.rs".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        invocation
+            .action(sysroot_action_context(&workspace, before))
+            .unwrap()
+            .bytes,
+        invocation
+            .action(sysroot_action_context(&workspace, after))
+            .unwrap()
+            .bytes,
+        "resolved-root coverage must keep the existing action key byte-for-byte"
+    );
+}
+
 #[test]
 fn standalone_workspace_mapping_wins_beneath_home() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().join("home");
     let workspace = home.join("src/project");
-    let mappings = path_mappings_with_env(&workspace, None, None, |name| match name {
+    let mappings = path_mappings_with_env(&workspace, None, None, None, |name| match name {
         "HOME" => Some(home.as_os_str().to_owned()),
         _ => None,
     });
@@ -761,7 +1238,7 @@ fn standalone_workspace_mapping_uses_the_outer_workspace_for_members() {
     std::fs::write(workspace.join("Cargo.lock"), "").unwrap();
     std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"widget\"\n").unwrap();
 
-    let mappings = path_mappings_with_env(&member, None, None, |_| None);
+    let mappings = path_mappings_with_env(&member, None, None, None, |_| None);
 
     assert!(
         mappings
@@ -782,7 +1259,7 @@ fn standalone_registry_mapping_uses_the_default_cargo_home() {
     )
     .unwrap();
 
-    let mappings = path_mappings_with_env(&dependency, None, None, |name| match name {
+    let mappings = path_mappings_with_env(&dependency, None, None, None, |name| match name {
         "HOME" => Some(home.as_os_str().to_owned()),
         _ => None,
     });
@@ -809,6 +1286,7 @@ fn session_mappings(
 ) -> Vec<PathMapping> {
     PathMapping::ordered(&path_mappings_with_env(
         working_dir,
+        None,
         None,
         None,
         |name| match name {
@@ -898,6 +1376,7 @@ fn cargo_registry_mapping_follows_a_child_symlink() {
         directory.path(),
         None,
         None,
+        None,
         |name| match name {
             "CARGO_HOME" => Some(cargo_home.as_os_str().to_owned()),
             _ => None,
@@ -966,6 +1445,7 @@ fn a_units_profile_directory_is_its_own_placeholder() {
             directory.path(),
             Some(output),
             target_name,
+            None,
             |name| match name {
                 crate::session::TARGET_DIR_ENV => Some(target.as_os_str().to_owned()),
                 _ => None,
@@ -993,6 +1473,7 @@ fn a_units_profile_directory_is_its_own_placeholder() {
         directory.path(),
         Some(&target.join(triple).join("alt/deps")),
         Some(triple),
+        None,
         |name| match name {
             crate::session::TARGET_DIR_ENV => Some(target.as_os_str().to_owned()),
             _ => None,
@@ -1852,7 +2333,7 @@ fn a_stable_out_dir_is_mapped_by_name_beneath_its_root() {
     let root = directory.path().join("cache/out-dirs/v1");
     let out_dir = root.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     let workspace = directory.path().join("src/project");
-    let mappings = path_mappings_with_env(&workspace, None, None, |name| match name {
+    let mappings = path_mappings_with_env(&workspace, None, None, None, |name| match name {
         "OUT_DIR" => Some(out_dir.as_os_str().to_owned()),
         crate::out_dir::ROOT_ENV => Some(root.as_os_str().to_owned()),
         _ => None,
@@ -1868,7 +2349,7 @@ fn a_stable_out_dir_is_mapped_by_name_beneath_its_root() {
     // Cargo's own OUT_DIR, under the target directory, is not a root of its
     // own: it normalizes under `${target}` as it always did.
     let checkout_out_dir = workspace.join("target/debug/build/x/out");
-    let mappings = path_mappings_with_env(&workspace, None, None, |name| match name {
+    let mappings = path_mappings_with_env(&workspace, None, None, None, |name| match name {
         "OUT_DIR" => Some(checkout_out_dir.as_os_str().to_owned()),
         crate::out_dir::ROOT_ENV => Some(root.as_os_str().to_owned()),
         _ => None,
@@ -1895,6 +2376,8 @@ fn external_native_mappings_preserve_installation_identity() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
+        target: None,
+        compiler_key: OnceLock::new(),
         arguments: vec![],
         build_script_inputs: None,
     };
@@ -1939,6 +2422,8 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
+        target: None,
+        compiler_key: OnceLock::new(),
         arguments: vec![],
         build_script_inputs: None,
     };
@@ -1967,6 +2452,8 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut absolute_portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
+        target: None,
+        compiler_key: OnceLock::new(),
         arguments: vec![],
         build_script_inputs: None,
     };
@@ -2688,6 +3175,8 @@ fn a_non_utf8_workspace_root_is_keyed_to_its_checkout() {
             )],
             arguments: Vec::new(),
             build_script_inputs: None,
+            target: None,
+            compiler_key: std::sync::OnceLock::new(),
         };
         portable.key_workspace_to_checkout(false);
         portable.mappings.remove(0).placeholder
