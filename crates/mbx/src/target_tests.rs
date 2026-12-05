@@ -941,8 +941,22 @@ fn keeps_the_target_directory_of_an_idle_checkout() {
     assert!(managed.join("artifact").exists());
 }
 
+/// A size limit applied as a disk short of \`gc.min_free_size\` applies it:
+/// the one collection that reaches the views of checkouts that are present.
+fn collect_short(root: &Path, max_bytes: Option<u64>, dry_run: bool) -> CollectionOutcome {
+    collect_by(
+        root,
+        max_bytes,
+        None,
+        None,
+        &Precedence::default(),
+        Urgency::ShortDisk,
+        dry_run,
+    )
+    .unwrap()
+}
 #[test]
-fn target_budget_collects_oldest_live_view_first() {
+fn a_size_limit_collects_the_oldest_view_first() {
     let directory = tempfile::tempdir().unwrap();
     let config = test_config(directory.path(), true);
     let old_workspace = checkout(directory.path(), "old");
@@ -969,7 +983,7 @@ fn target_budget_collects_oldest_live_view_first() {
     record.updated_secs = 1;
     std::fs::write(&old_record, serde_json::to_vec(&record).unwrap()).unwrap();
 
-    let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
+    let outcome = collect_short(&config.target.root, Some(10), false);
 
     assert_eq!(outcome.removed_live_views, 1);
     assert_eq!(outcome.removed_bytes, 5);
@@ -1002,7 +1016,7 @@ fn dry_run_leaves_selected_target_views_in_place() {
     std::fs::write(old.join("artifact"), b"outputs").unwrap();
     age_view(&config.target.root, &old_workspace, 1);
 
-    let outcome = collect(&config.target.root, Some(0), None, true).unwrap();
+    let outcome = collect_short(&config.target.root, Some(0), true);
 
     assert_eq!(outcome.removed_live_views, 1);
     assert!(old.join("artifact").exists());
@@ -1025,7 +1039,7 @@ fn age_view(root: &Path, workspace_root: &Path, updated_secs: u64) {
 }
 
 #[test]
-fn a_budget_smaller_than_one_target_directory_collects_it() {
+fn a_limit_smaller_than_one_target_directory_collects_it() {
     let directory = tempfile::tempdir().unwrap();
     let config = test_config(directory.path(), true);
     let workspace = checkout(directory.path(), "project");
@@ -1034,8 +1048,8 @@ fn a_budget_smaller_than_one_target_directory_collects_it() {
 
     age_view(&config.target.root, &workspace, 1);
 
-    // The budget applies even when just one inactive target remains.
-    let outcome = collect(&config.target.root, Some(16), None, false).unwrap();
+    // The limit applies even when just one inactive target remains.
+    let outcome = collect_short(&config.target.root, Some(16), false);
 
     assert_eq!(outcome.removed_views, 1);
     assert_eq!(outcome.remaining_bytes, 0);
@@ -1043,7 +1057,7 @@ fn a_budget_smaller_than_one_target_directory_collects_it() {
 }
 
 #[test]
-fn an_over_budget_sweep_collects_even_the_most_recently_used_view() {
+fn a_short_disk_collects_even_the_most_recently_used_view() {
     let directory = tempfile::tempdir().unwrap();
     let config = test_config(directory.path(), true);
     let old_workspace = checkout(directory.path(), "old");
@@ -1067,8 +1081,8 @@ fn an_over_budget_sweep_collects_even_the_most_recently_used_view() {
     age_view(&config.target.root, &old_workspace, 1);
     age_view(&config.target.root, &new_workspace, 2);
 
-    // Neither inactive view fits under this budget, so both go.
-    let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
+    // Neither inactive view fits under this limit, so both go.
+    let outcome = collect_short(&config.target.root, Some(10), false);
 
     assert_eq!(outcome.removed_live_views, 2);
     assert!(!has_outputs(&old), "the older view is collected");
@@ -1281,7 +1295,7 @@ fn a_view_a_build_is_compiling_in_is_kept() {
     assert!(cargo.try_lock().unwrap());
     date_profile_writes(&old, 1);
 
-    let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
+    let outcome = collect_short(&config.target.root, Some(10), false);
 
     assert_eq!(outcome.kept_active_views, 1);
     assert_eq!(outcome.removed_views, 0);
@@ -1292,7 +1306,7 @@ fn a_view_a_build_is_compiling_in_is_kept() {
     // goes with the lock: Windows will not rename a directory while a file
     // inside it is open, which is the same answer as a held lock.
     drop(cargo);
-    let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
+    let outcome = collect_short(&config.target.root, Some(10), false);
 
     assert_eq!(outcome.removed_live_views, 1);
     assert!(!has_outputs(&old));
@@ -1333,7 +1347,7 @@ fn a_view_claimed_since_the_selection_is_kept() {
         Some(Duration::from_secs(10)),
         None,
         &Precedence::default(),
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
         now_secs(),
         |_| {},
@@ -1389,7 +1403,7 @@ fn a_checkout_recreated_since_the_selection_is_kept() {
         None,
         None,
         &Precedence::default(),
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
         now_secs(),
         |_| {},
@@ -1437,7 +1451,7 @@ fn a_view_refreshed_within_the_last_seconds_is_kept() {
         Some(Duration::ZERO),
         None,
         &Precedence::default(),
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
         now,
         |_| {},
@@ -1478,7 +1492,7 @@ fn a_record_rewritten_during_the_removal_is_kept() {
         None,
         None,
         &Precedence::default(),
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
         now_secs(),
         |_| {},
@@ -1576,14 +1590,14 @@ fn a_kept_most_recent_target_does_not_spare_an_older_one() {
     };
 
     // Only the kept, most recent target fits: sparing `human` as well would
-    // leave the budget unmet for nothing.
+    // leave the limit unmet for nothing.
     let outcome = collect_by(
         &config.target.root,
         Some(1),
         None,
         None,
         &precedence,
-        RunningPrograms::Spare,
+        Urgency::ShortDisk,
         false,
     )
     .unwrap();
@@ -1613,7 +1627,7 @@ fn ranked_views(root: &Path, config: &Config) -> [(PathBuf, PathBuf); 4] {
 }
 
 #[test]
-fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones() {
+fn a_short_disk_takes_evict_first_targets_before_older_ones_and_never_kept_ones() {
     let directory = tempfile::tempdir().unwrap();
     let config = test_config(directory.path(), true);
     let [kept, agent, human, newest] = ranked_views(directory.path(), &config);
@@ -1629,7 +1643,7 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
         None,
         None,
         &precedence,
-        RunningPrograms::Spare,
+        Urgency::ShortDisk,
         false,
     )
     .unwrap();
@@ -1643,14 +1657,14 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
     assert!(kept.1.exists());
     assert!(newest.1.exists());
 
-    // Only the explicitly kept target survives a zero-byte budget.
+    // Only the explicitly kept target survives a zero-byte limit.
     let outcome = collect_by(
         &config.target.root,
         Some(0),
         None,
         None,
         &precedence,
-        RunningPrograms::Spare,
+        Urgency::ShortDisk,
         false,
     )
     .unwrap();
@@ -1676,7 +1690,7 @@ fn the_most_recent_target_is_collected_when_it_is_evict_first() {
         None,
         None,
         &precedence,
-        RunningPrograms::Spare,
+        Urgency::ShortDisk,
         false,
     )
     .unwrap();
@@ -1705,7 +1719,7 @@ fn a_kept_target_outlives_its_age_but_not_its_checkout() {
         Some(Duration::from_secs(60)),
         None,
         &precedence,
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
     )
     .unwrap();
@@ -1722,7 +1736,7 @@ fn a_kept_target_outlives_its_age_but_not_its_checkout() {
         None,
         None,
         &precedence,
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
     )
     .unwrap();
@@ -1811,8 +1825,8 @@ fn views_sharing_a_seeded_link_count_it_once() {
     assert_eq!(stats(&config.target.root).unwrap().bytes, 115);
 
     // Removing the first view leaves the shared file in the second, so it
-    // frees only what the first held alone, and that meets the budget.
-    let outcome = collect(&config.target.root, Some(110), None, false).unwrap();
+    // frees only what the first held alone, and that meets the limit.
+    let outcome = collect_short(&config.target.root, Some(110), false);
     assert_eq!(outcome.removed_views, 1);
     assert_eq!(outcome.removed_bytes, 5);
     assert_eq!(outcome.released_bytes, 5);
@@ -1820,7 +1834,7 @@ fn views_sharing_a_seeded_link_count_it_once() {
     assert_eq!(outcome.remaining_bytes, 110);
     assert!(!has_outputs(&first));
 
-    let outcome = collect(&config.target.root, Some(0), None, false).unwrap();
+    let outcome = collect_short(&config.target.root, Some(0), false);
     assert_eq!(outcome.removed_bytes, 110, "the last link takes the file");
     assert_eq!(outcome.released_bytes, 110);
     assert_eq!(outcome.remaining_bytes, 0);
@@ -1842,7 +1856,7 @@ fn old_views_sharing_a_file_do_not_drag_a_newer_one_into_eviction() {
     std::fs::hard_link(first.join("shared"), second.join("shared")).unwrap();
     let newest = view_with(directory.path(), &config, "newest", 3, &[("own", 50)]);
 
-    let outcome = collect(&config.target.root, Some(60), None, false).unwrap();
+    let outcome = collect_short(&config.target.root, Some(60), false);
 
     assert_eq!(outcome.removed_views, 2);
     assert_eq!(outcome.removed_bytes, 102);
@@ -1860,7 +1874,7 @@ fn a_view_linked_to_the_store_is_removed_without_releasing_the_link() {
     std::fs::write(&object, vec![0_u8; 40]).unwrap();
     std::fs::hard_link(&object, view.join("restored")).unwrap();
 
-    let outcome = collect(&config.target.root, Some(0), None, false).unwrap();
+    let outcome = collect_short(&config.target.root, Some(0), false);
 
     assert_eq!(outcome.removed_bytes, 43);
     assert_eq!(
@@ -1879,12 +1893,47 @@ fn a_dry_run_weighs_shared_files_like_a_real_one() {
     let first = view_with(directory.path(), &config, "first", 1, &[("own", 5)]);
     view_with(directory.path(), &config, "second", 2, &[("own", 10)]);
 
-    let outcome = collect(&config.target.root, Some(10), None, true).unwrap();
+    let outcome = collect_short(&config.target.root, Some(10), true);
 
     assert_eq!(outcome.removed_views, 1);
     assert_eq!(outcome.removed_bytes, 5);
     assert_eq!(outcome.remaining_bytes, 10);
     assert!(first.join("own").exists());
+}
+
+/// A size budget keeps every view of a checkout that is present and takes
+/// those of checkouts out of reach, least recently used first.
+#[cfg(unix)]
+#[test]
+fn a_budget_takes_only_out_of_reach_checkouts_oldest_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let present = view_with(directory.path(), &config, "present", 1, &[("own", 100)]);
+    let [older, newer] = [("older", 2), ("newer", 3)].map(|(name, updated_secs)| {
+        let parent = directory.path().join(name);
+        let view = view_with(&parent, &config, "checkout", updated_secs, &[("own", 10)]);
+        crate::target::unmount(&parent.join("checkout"));
+        view
+    });
+
+    let outcome = collect(&config.target.root, Some(110), None, false).unwrap();
+
+    assert_eq!(outcome.removed_live_views, 1, "{outcome:?}");
+    assert!(
+        !older.join("own").exists(),
+        "the least recently used goes first"
+    );
+    assert!(newer.join("own").exists(), "one removal meets the budget");
+    assert!(
+        present.join("own").exists(),
+        "a present checkout keeps its view"
+    );
+
+    let outcome = collect(&config.target.root, Some(0), None, false).unwrap();
+
+    assert_eq!(outcome.removed_live_views, 1, "{outcome:?}");
+    assert!(!newer.join("own").exists());
+    assert!(present.join("own").exists(), "however far over the budget");
 }
 
 #[test]
@@ -1976,7 +2025,7 @@ fn a_file_written_after_the_measure_is_not_credited() {
         Some(Duration::from_secs(10)),
         None,
         &Precedence::default(),
-        RunningPrograms::Spare,
+        Urgency::Budget,
         false,
         now_secs(),
         |_| {},
@@ -2103,7 +2152,8 @@ fn a_program_run_from_a_target_since_its_build_counts_as_use() {
     age_view(&config.target.root, &ran_workspace, 1);
     age_view(&config.target.root, &built_workspace, 2);
 
-    let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
+    // Both checkouts are present, which only a short disk's limit reaches.
+    let outcome = collect_short(&config.target.root, Some(10), false);
 
     assert_eq!(outcome.removed_live_views, 1);
     assert!(program.exists(), "the target whose program ran is kept");
@@ -2192,7 +2242,7 @@ fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
                 outdated_dependencies: true,
             },
             &Precedence::default(),
-            RunningPrograms::Spare,
+            Urgency::Budget,
             false,
         )
         .unwrap()
@@ -2313,7 +2363,7 @@ fn collect_inactive(
         max_age,
         None,
         &Precedence::default(),
-        RunningPrograms::Ignore,
+        Urgency::ShortDisk,
         dry_run,
     )
 }
@@ -2451,7 +2501,7 @@ fn plain_cargo_writes_after_selection_keep_a_recorded_view() {
                 (!budget).then_some(Duration::from_secs(60)),
                 None,
                 &Precedence::default(),
-                RunningPrograms::Ignore,
+                Urgency::ShortDisk,
                 false,
                 now_secs(),
                 |_| {},
@@ -2522,7 +2572,7 @@ fn plain_cargo_writes_while_acquiring_locks_are_not_absorbed_by_pruning() {
             Some(Duration::from_secs(60)),
             None,
             &Precedence::default(),
-            RunningPrograms::Ignore,
+            Urgency::ShortDisk,
             false,
             now_secs(),
             |_| {
@@ -2575,7 +2625,7 @@ fn a_new_profile_after_the_pruning_snapshot_keeps_the_view() {
         Some(Duration::from_secs(60)),
         None,
         &Precedence::default(),
-        RunningPrograms::Ignore,
+        Urgency::ShortDisk,
         false,
         now_secs(),
         |_| {},
@@ -2832,7 +2882,7 @@ fn collection_removes_replaced_test_binaries_from_a_target_in_use() {
             None,
             max_executable_builds,
             &Precedence::default(),
-            RunningPrograms::Ignore,
+            Urgency::ShortDisk,
             false,
         )
         .unwrap()
@@ -2846,4 +2896,125 @@ fn collection_removes_replaced_test_binaries_from_a_target_in_use() {
     assert_eq!(outcome.removed_units, 1);
     assert!(!replaced.exists());
     assert!(newest.join("out/widget").is_file());
+}
+
+#[test]
+fn untracked_target_size_and_age_use_one_initial_directory_walk() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let view = view_with(root.path(), &config, "untracked", 1, &[]);
+    std::fs::remove_file(view.with_extension("json")).unwrap();
+    let nested = view.join("debug/deps");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("artifact"), b"held").unwrap();
+
+    let before = crate::disk_usage::directory_listings();
+    let outcome = collect(&config.target.root, Some(4), None, true).unwrap();
+    let listings = crate::disk_usage::directory_listings() - before;
+    assert_eq!(outcome.remaining_bytes, 4);
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(
+        listings, 3,
+        "the view, debug and deps each need one listing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_target_with_no_representable_age_counts_toward_the_budget_but_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let view = view_with(root.path(), &config, "untracked", 1, &[("artifact", 4)]);
+    std::fs::remove_file(view.with_extension("json")).unwrap();
+    // The existing policy only ranks times representable as seconds since the epoch.
+    for path in [view.join("artifact"), view.clone()] {
+        filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(-1, 0)).unwrap();
+    }
+
+    let outcome = collect_by(
+        &config.target.root,
+        Some(0),
+        None,
+        EarlyRemoval::default(),
+        &Precedence::default(),
+        Urgency::ShortDisk,
+        true,
+    )
+    .unwrap();
+    assert_eq!(outcome.remaining_bytes, 4);
+    assert_eq!(outcome.removed_views, 0);
+    assert!(view.join("artifact").exists());
+}
+
+#[test]
+fn a_nested_untracked_target_edit_under_reservation_prevents_collection() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let view = view_with(root.path(), &config, "untracked", 1, &[]);
+    std::fs::remove_file(view.with_extension("json")).unwrap();
+    let nested = view.join("debug/deps");
+    std::fs::create_dir_all(&nested).unwrap();
+    let artifact = nested.join("artifact");
+    std::fs::write(&artifact, b"held").unwrap();
+    let now = now_secs();
+    let outcome = collect_with(
+        &config.target.root,
+        Some(0),
+        None,
+        EarlyRemoval::default(),
+        &Precedence::default(),
+        Urgency::ShortDisk,
+        false,
+        now,
+        |_| {},
+        |_| {},
+        || {},
+        |reserved| {
+            assert_eq!(reserved, view);
+            let edited = std::fs::File::options()
+                .write(true)
+                .open(&artifact)
+                .unwrap();
+            std::io::Write::write_all(&mut &edited, b"edit").unwrap();
+            edited
+                .set_modified(UNIX_EPOCH + Duration::from_secs(now + 5))
+                .unwrap();
+        },
+        || {},
+    )
+    .unwrap();
+    assert_eq!(outcome.kept_active_views, 1);
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(std::fs::read(artifact).unwrap(), b"edit");
+}
+
+#[cfg(unix)]
+#[test]
+fn short_disk_removes_untracked_target_bytes_without_releasing_the_kept_link() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let kept = view_with(root.path(), &config, "kept", 1, &[("shared", 100)]);
+    let untracked = view_with(root.path(), &config, "untracked", 2, &[("own", 7)]);
+    std::fs::remove_file(untracked.with_extension("json")).unwrap();
+    std::fs::hard_link(kept.join("shared"), untracked.join("shared")).unwrap();
+    let precedence = Precedence {
+        keep: vec![PathBuf::from("kept")],
+        ..Precedence::default()
+    };
+    let outcome = collect_by(
+        &config.target.root,
+        Some(100),
+        None,
+        EarlyRemoval::default(),
+        &precedence,
+        Urgency::ShortDisk,
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.removed_untracked_views, 1);
+    assert_eq!(outcome.removed_bytes, 7);
+    assert_eq!(outcome.released_bytes, 7);
+    assert_eq!(outcome.remaining_bytes, 100);
+    assert!(!untracked.exists());
+    assert!(kept.join("shared").exists());
 }

@@ -267,6 +267,21 @@ struct Doomed {
     units: u64,
 }
 
+/// Unused units of one target directory, moved aside to be deleted.
+///
+/// The move happens under Cargo's locks, so no build reads a unit while it
+/// goes. The deletion needs no lock: nothing reaches a removal directory, and
+/// a collector keeping its unlinks to a pace would otherwise keep a build
+/// waiting on Cargo's lock for as long as they take.
+#[must_use = "moved units stay on the disk until removed"]
+pub(crate) struct Moved {
+    dry_run: bool,
+    /// Each profile, with the units and reason tallies moved into its removal directory.
+    profiles: Vec<(PathBuf, u64, BTreeMap<Reason, Tally>)>,
+    /// What a dry run counted in place of moving.
+    outcome: UnitOutcome,
+}
+
 /// [`prune_by`] with every compiler present and access times recorded, which
 /// leaves the age limit, the executable limit, the replaced rule and, given
 /// `locked`, the lockfile's.
@@ -315,7 +330,25 @@ pub(crate) fn prune_by(
     dry_run: bool,
     ledger: &mut Ledger,
 ) -> UnitOutcome {
-    let mut outcome = UnitOutcome::default();
+    move_by(profiles, limits, compilers, scope, now, dry_run, ledger).remove(ledger)
+}
+
+/// Move unused units aside under Cargo's locks, for [`Moved::remove`] to delete
+/// after Cargo's locks and the view lease are dropped.
+pub(crate) fn move_by(
+    profiles: &[PathBuf],
+    limits: UnitLimits,
+    compilers: &Compilers,
+    scope: Scope<'_>,
+    now: SystemTime,
+    dry_run: bool,
+    ledger: &mut Ledger,
+) -> Moved {
+    let mut moved = Moved {
+        dry_run,
+        profiles: Vec::new(),
+        outcome: UnitOutcome::default(),
+    };
     let access_times = scope.access_times;
     let cutoff = |age: Duration| now.checked_sub(age.saturating_add(ACCESS_TIME_SLACK));
     let replaced_after = limits.max_age.map(|age| age.min(REPLACED_GRACE));
@@ -336,62 +369,78 @@ pub(crate) fn prune_by(
         compilers: Some(compilers).filter(|compilers| limits.any() && compilers.any_gone()),
     };
     if !rules.any() {
-        return outcome;
+        return moved;
     }
     let mut versions = Versions::default();
     for profile in profiles {
         // Cargo's locks exclude builds while pruning. Preserve the directory
         // mtimes so GC's own deletions do not count as a later build.
         let _writes = (!dry_run).then(|| PreserveWrites::new(profile));
-        // Counted, because the caller measured the view before this pass and
-        // would otherwise weigh bytes already gone against the budget.
-        outcome
-            .removal
-            .add(remove_abandoned_removals(profile, dry_run, ledger));
         let doomed = doomed(profile, &rules, &mut versions);
-        if doomed.is_empty() {
-            continue;
-        }
-        let units = doomed.iter().map(|doomed| doomed.units).sum::<u64>();
+        let mut moved_units = 0;
         let mut reasons = BTreeMap::<Reason, Tally>::new();
-        for doomed in &doomed {
-            // The outputs a pre-1.100 fingerprint vouches for go with it and
-            // count for nothing more.
-            reasons.entry(doomed.reason).or_default().count += doomed.units;
-        }
-        if dry_run {
+        if !doomed.is_empty() {
+            let units = doomed.iter().map(|doomed| doomed.units).sum::<u64>();
             for doomed in &doomed {
-                let removal = remove_tree_counting_with_keys(&doomed.path, ledger, false);
-                reasons.entry(doomed.reason).or_default().bytes += removal.release.logical;
-                outcome.removal.add(removal);
+                // The outputs a pre-1.100 fingerprint vouches for go with it and
+                // count for nothing more.
+                reasons.entry(doomed.reason).or_default().count += doomed.units;
             }
-            outcome.removed_units += units;
-            add_reasons(&mut outcome, profile, reasons);
-            continue;
-        }
-        let paths = doomed
-            .into_iter()
-            .map(|doomed| doomed.path)
-            .collect::<Vec<_>>();
-        match remove(profile, &paths, ledger) {
-            Ok((removal, gone)) => {
-                // Units count as removed once nothing of them is left; files
-                // count as they go.
-                if gone {
-                    outcome.removed_units += units;
-                    add_reasons(&mut outcome, profile, reasons);
+            if dry_run {
+                for doomed in &doomed {
+                    let removal = remove_tree_counting_with_keys(&doomed.path, ledger, false);
+                    reasons.entry(doomed.reason).or_default().bytes += removal.release.logical;
+                    moved.outcome.removal.add(removal);
                 }
-                outcome.removal.add(removal);
-            }
-            Err(error) => {
-                log::warn!(
-                    "could not remove unused build units in {}: {error}",
-                    profile.display()
-                );
+                moved.outcome.removed_units += units;
+                add_reasons(&mut moved.outcome, profile, reasons);
+                reasons = BTreeMap::new();
+            } else {
+                let paths = doomed
+                    .into_iter()
+                    .map(|doomed| doomed.path)
+                    .collect::<Vec<_>>();
+                match move_aside(profile, &paths) {
+                    Ok(()) => moved_units = units,
+                    Err(error) => {
+                        log::warn!(
+                            "could not remove unused build units in {}: {error}",
+                            profile.display()
+                        );
+                        reasons.clear();
+                    }
+                }
             }
         }
+        moved.profiles.push((profile.clone(), moved_units, reasons));
     }
-    outcome
+    moved
+}
+
+impl Moved {
+    /// Delete what this pass moved aside and whatever an interrupted one
+    /// left, releasing each file from `ledger` once it is gone; a dry run
+    /// only counts what an interrupted pass left.
+    pub(crate) fn remove(self, ledger: &mut Ledger) -> UnitOutcome {
+        let mut outcome = self.outcome;
+        for (profile, units, reasons) in self.profiles {
+            // Removing `.mbx-removing-*` from `profile` updates `profile`'s
+            // own mtime; restore it so GC's deletion never looks like a build.
+            let _writes = (!self.dry_run).then(|| PreserveWrites::directory(&profile));
+            // Counted, because the caller measured the view before this pass
+            // and would otherwise weigh bytes already gone against the budget.
+            outcome
+                .removal
+                .add(remove_removals(&profile, self.dry_run, ledger));
+            // Units count as removed once nothing of them is left; files
+            // count as they go.
+            if units > 0 && !removal_path(&profile).exists() {
+                outcome.removed_units += units;
+                add_reasons(&mut outcome, &profile, reasons);
+            }
+        }
+        outcome
+    }
 }
 
 fn add_reasons(outcome: &mut UnitOutcome, profile: &Path, reasons: BTreeMap<Reason, Tally>) {
@@ -494,51 +543,59 @@ struct PreserveWrites(Vec<(std::fs::File, PathBuf, SystemTime)>);
 
 impl PreserveWrites {
     fn new(profile: &Path) -> Self {
+        Self::paths([
+            profile.to_path_buf(),
+            profile.join("build"),
+            profile.join("incremental"),
+        ])
+    }
+
+    fn directory(profile: &Path) -> Self {
+        Self::paths([profile.to_path_buf()])
+    }
+
+    fn paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         Self(
             // Cleanup changes these parents. deps/.fingerprint are removed
             // whole.
-            [
-                profile.to_path_buf(),
-                profile.join("build"),
-                profile.join("incremental"),
-            ]
-            .into_iter()
-            .filter_map(|path| {
-                // Child links can belong to another checkout. Never open their
-                // destinations for timestamp restoration.
-                if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
-                    return None;
-                }
-                #[cfg(unix)]
-                let directory = {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                        .open(&path)
-                };
-                #[cfg(windows)]
-                let directory = {
-                    use std::os::windows::fs::OpenOptionsExt as _;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-                        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    // Child links can belong to another checkout. Never open their
+                    // destinations for timestamp restoration.
+                    if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
+                        return None;
+                    }
+                    #[cfg(unix)]
+                    let directory = {
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                            .open(&path)
                     };
-                    std::fs::OpenOptions::new()
-                        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(&path)
-                };
-                #[cfg(not(any(unix, windows)))]
-                let directory = std::fs::File::open(&path);
-                let directory = directory.ok()?;
-                let metadata = directory.metadata().ok()?;
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return None;
-                }
-                Some((directory, path, metadata.modified().ok()?))
-            })
-            .collect(),
+                    #[cfg(windows)]
+                    let directory = {
+                        use std::os::windows::fs::OpenOptionsExt as _;
+                        use windows_sys::Win32::Storage::FileSystem::{
+                            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                            FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+                        };
+                        std::fs::OpenOptions::new()
+                            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(&path)
+                    };
+                    #[cfg(not(any(unix, windows)))]
+                    let directory = std::fs::File::open(&path);
+                    let directory = directory.ok()?;
+                    let metadata = directory.metadata().ok()?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        return None;
+                    }
+                    Some((directory, path, metadata.modified().ok()?))
+                })
+                .collect(),
         )
     }
 }
@@ -1471,18 +1528,13 @@ fn modified(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-/// Move `doomed` into one directory in `profile`, then delete it.
+/// Move `doomed` into this process's removal directory in `profile`.
 ///
 /// A unit is moved whole before any of its files go, so an interrupted
 /// removal never leaves a fingerprint vouching for outputs that are gone. The
 /// next collection finishes whatever an interrupted one left.
-/// Returns what went, and whether all of it did.
-fn remove(
-    profile: &Path,
-    doomed: &[PathBuf],
-    ledger: &mut Ledger,
-) -> std::io::Result<(Removal, bool)> {
-    let removal = profile.join(format!("{REMOVAL_PREFIX}{}", std::process::id()));
+fn move_aside(profile: &Path, doomed: &[PathBuf]) -> std::io::Result<()> {
+    let removal = removal_path(profile);
     std::fs::create_dir_all(&removal)?;
     for (index, path) in doomed.iter().enumerate() {
         std::fs::rename(path, removal.join(index.to_string()))?;
@@ -1493,13 +1545,16 @@ fn remove(
             let _ = std::fs::remove_dir(package);
         }
     }
-    let counted = remove_tree_counting_with_keys(&removal, ledger, true);
-    Ok((counted, !removal.exists()))
+    Ok(())
 }
 
-/// Finish deleting what an interrupted collection moved aside in `profile`,
-/// releasing what goes from `ledger`; a dry run only counts it.
-fn remove_abandoned_removals(profile: &Path, dry_run: bool, ledger: &mut Ledger) -> Removal {
+fn removal_path(profile: &Path) -> PathBuf {
+    profile.join(format!("{REMOVAL_PREFIX}{}", std::process::id()))
+}
+
+/// Delete what this collection and any interrupted one moved aside in
+/// `profile`, releasing what goes from `ledger`; a dry run only counts it.
+fn remove_removals(profile: &Path, dry_run: bool, ledger: &mut Ledger) -> Removal {
     let mut removal = Removal::default();
     let Ok(listing) = std::fs::read_dir(profile) else {
         return removal;

@@ -14,6 +14,7 @@ mod events;
 #[cfg(test)]
 mod filetime_compat;
 mod locked;
+pub mod unlink_pace;
 
 use eyre::{Context, Result};
 use locked::LockedPackages;
@@ -128,7 +129,34 @@ pub struct ProjectUsage {
     pub identities: u64,
     pub action_bytes: u64,
     pub target_bytes: u64,
-    pub live: bool,
+    pub presence: CheckoutPresence,
+}
+
+/// What the filesystem says about the checkout a store claim names.
+///
+/// Ordered from least to most present, so a workspace with several claims
+/// takes its best one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CheckoutPresence {
+    /// Deleted, or its claim expired: nothing speaks for it.
+    #[default]
+    Gone,
+    /// Absent, but not provably deleted: its nearest existing ancestor is on
+    /// another filesystem than the store, which may be a volume that is not
+    /// mounted now, or the check failed. Its cache is kept until its claim
+    /// expires, but it is no workspace that is there.
+    Unreachable,
+    /// Its root exists.
+    Present,
+}
+
+/// The workspaces the store's claims speak for, as `mbx stats` counts them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceCensus {
+    /// The reusable cache bytes of each workspace present on disk.
+    pub present_cache_bytes: Vec<u64>,
+    /// Workspaces absent but kept; see [`CheckoutPresence::Unreachable`].
+    pub unreachable: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1368,7 +1396,7 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
         drop(guard);
         if removed.contains(identity) {
-            let _ = std::fs::remove_file(&lock_path);
+            let _ = unlink_pace::remove_file(&lock_path);
         }
     }
 
@@ -1396,7 +1424,7 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
                 .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata));
             if idle && let Some(guard) = claim_task_manifest_lock(&entry.path()) {
                 drop(guard);
-                let _ = std::fs::remove_file(entry.path());
+                let _ = unlink_pace::remove_file(&entry.path());
             }
         }
     }
@@ -1611,24 +1639,37 @@ fn checkout_target_bytes(sizes: &mut BTreeMap<PathBuf, u64>, record: &CheckoutRe
 /// makes each row answer "how much keeps this workspace warm" without
 /// pretending shared storage can be divided exactly between projects.
 pub fn projects(store: &Path) -> Result<Vec<ProjectUsage>> {
-    project_usage(store, true)
+    project_usage(store, true, CheckoutPresence::Unreachable)
 }
 
-/// The reusable cache bytes of each live workspace, as [`projects`] counts
-/// them.
+/// The reusable cache bytes of each workspace present on disk, as [`projects`]
+/// counts them, and how many more are unreachable.
 ///
 /// Sizing target directories is most of what [`projects`] costs on a machine
-/// with many checkouts, and an estimate of cache sharing never looks at them.
-pub fn live_project_cache_bytes(store: &Path) -> Result<Vec<u64>> {
-    Ok(project_usage(store, false)?
-        .into_iter()
-        .filter(|project| project.live)
-        .map(|project| project.action_bytes)
-        .collect())
+/// with many checkouts, and an estimate of cache sharing never looks at them,
+/// nor at the manifests of workspaces that are not there.
+pub fn workspace_census(store: &Path) -> Result<WorkspaceCensus> {
+    let mut census = WorkspaceCensus::default();
+    for project in project_usage(store, false, CheckoutPresence::Present)? {
+        match project.presence {
+            CheckoutPresence::Present => census.present_cache_bytes.push(project.action_bytes),
+            CheckoutPresence::Unreachable => census.unreachable += 1,
+            CheckoutPresence::Gone => {}
+        }
+    }
+    Ok(census)
 }
 
-fn project_usage(store: &Path, size_targets: bool) -> Result<Vec<ProjectUsage>> {
-    let mut projects: BTreeMap<PathBuf, (BTreeSet<String>, bool, u64)> = BTreeMap::new();
+/// Every recorded workspace's usage. The manifests of workspaces at least as
+/// present as `resolve` are resolved into reachable bytes; the others count
+/// only what those already reach.
+fn project_usage(
+    store: &Path,
+    size_targets: bool,
+    resolve: CheckoutPresence,
+) -> Result<Vec<ProjectUsage>> {
+    let mut projects: BTreeMap<PathBuf, (BTreeSet<String>, CheckoutPresence, u64)> =
+        BTreeMap::new();
     let mut target_sizes = BTreeMap::new();
     let root = store.join(CHECKOUTS_DIR);
     for identity_entry in read_dir_or_empty(&root)? {
@@ -1641,10 +1682,11 @@ fn project_usage(store: &Path, size_targets: bool) -> Result<Vec<ProjectUsage>> 
                 continue;
             };
             let project = projects.entry(record.workspace_root.clone()).or_default();
-            if claim_is_live(store, &record) {
+            let presence = claim_presence(store, &record);
+            if presence != CheckoutPresence::Gone {
                 project.0.insert(identity.clone());
-                project.1 = true;
             }
+            project.1 = project.1.max(presence);
             if size_targets {
                 project.2 = project
                     .2
@@ -1654,19 +1696,20 @@ fn project_usage(store: &Path, size_targets: bool) -> Result<Vec<ProjectUsage>> 
     }
     let live = projects
         .values()
+        .filter(|(_, presence, _)| *presence >= resolve)
         .flat_map(|(identities, _, _)| identities.iter().cloned())
         .collect::<BTreeSet<_>>();
     let mut reachability = Reachability::new(store);
     resolve_identities(&reachability, &live);
     let mut usages = Vec::new();
-    for (workspace_root, (identities, live, target_bytes)) in projects {
+    for (workspace_root, (identities, presence, target_bytes)) in projects {
         let action_bytes = reachability.bytes(&identities);
         usages.push(ProjectUsage {
             workspace_root,
             identities: identities.len() as u64,
             action_bytes,
             target_bytes,
-            live,
+            presence,
         });
     }
     usages.sort_by(|left, right| {
@@ -2248,6 +2291,7 @@ fn gc_with_mode(
                         )? {
                             continue;
                         }
+                        unlink_pace::wait();
                         match slot.remove() {
                             Ok(true) => Removal::Removed,
                             Ok(false) => Removal::Missing,
@@ -2554,7 +2598,7 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
                 .is_some_and(|extension| extension == "lock")
                 && !claimed_staging_path(&path).exists()
             {
-                let _ = std::fs::remove_file(&path);
+                let _ = unlink_pace::remove_file(&path);
             }
             continue;
         }
@@ -2570,7 +2614,7 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
         if !matches!(lock.try_lock(), Ok(true)) {
             continue;
         }
-        if let Err(error) = std::fs::remove_dir_all(&path) {
+        if let Err(error) = unlink_pace::remove_dir_all(&path) {
             log::debug!(
                 "could not remove abandoned import staging {}: {error}",
                 path.display()
@@ -2578,7 +2622,7 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
             continue;
         }
         drop(lock);
-        let _ = std::fs::remove_file(&lock_path);
+        let _ = unlink_pace::remove_file(&lock_path);
     }
 }
 
@@ -2744,12 +2788,12 @@ fn prune_sessions(
         if matches!(remove(&paths.events)?, Removal::Removed) {
             prune.removed_streams += 1;
             prune.removed_bytes += metadata.len();
-            let _ = std::fs::remove_file(&paths.lock);
+            let _ = unlink_pace::remove_file(&paths.lock);
         }
     }
     if !dry_run {
         for lock in events::orphaned_locks(store) {
-            let _ = std::fs::remove_file(lock);
+            let _ = unlink_pace::remove_file(&lock);
         }
     }
     Ok(prune)
@@ -2895,10 +2939,19 @@ fn grouped_receipt_actions(store: &Path) -> Result<BTreeSet<CacheDigest>> {
         .collect())
 }
 
+/// What the filesystem says about the checkout a recorded claim names. An
+/// expired claim speaks for nothing.
+fn claim_presence(store: &Path, record: &CheckoutRecord) -> CheckoutPresence {
+    if claim_has_expired(record) {
+        return CheckoutPresence::Gone;
+    }
+    checkout_presence(store, &record.workspace_root)
+}
+
 /// Whether a recorded claim still speaks for a checkout that is using this
 /// store.
 fn claim_is_live(store: &Path, record: &CheckoutRecord) -> bool {
-    checkout_is_live_on(store, &record.workspace_root) && !claim_has_expired(record)
+    claim_presence(store, record) != CheckoutPresence::Gone
 }
 
 fn claim_has_expired(record: &CheckoutRecord) -> bool {
@@ -2910,7 +2963,7 @@ fn claim_has_expired(record: &CheckoutRecord) -> bool {
         .gt(&CHECKOUT_RETENTION.as_secs())
 }
 
-/// Whether the checkout a record names is still on disk.
+/// What the filesystem says about a checkout.
 ///
 /// Absence is believed only when the checkout is definitely absent and its
 /// nearest existing ancestor is on the same filesystem as the store. Walking
@@ -2919,27 +2972,38 @@ fn claim_has_expired(record: &CheckoutRecord) -> bool {
 /// its otherwise-empty parents.
 ///
 /// A different filesystem can be a mount whose contents are temporarily
-/// unavailable, so uncertainty there remains live. Errors are treated the same
-/// way: being wrong in that direction only delays collection; the other way
-/// round throws away a warm cache someone is still using.
-pub fn checkout_is_live_on(store: &Path, workspace_root: &Path) -> bool {
-    if !matches!(workspace_root.try_exists(), Ok(false)) {
-        return true;
+/// unavailable, so absence there is [`CheckoutPresence::Unreachable`], and so
+/// is an error: being wrong in that direction only delays collection; the
+/// other way round throws away a warm cache someone is still using.
+pub fn checkout_presence(store: &Path, workspace_root: &Path) -> CheckoutPresence {
+    match workspace_root.try_exists() {
+        Ok(true) => return CheckoutPresence::Present,
+        Ok(false) => {}
+        Err(_) => return CheckoutPresence::Unreachable,
     }
-
     let Ok(store_metadata) = std::fs::metadata(store) else {
-        return true;
+        return CheckoutPresence::Unreachable;
     };
     for ancestor in workspace_root.ancestors().skip(1) {
         match std::fs::metadata(ancestor) {
             Ok(ancestor_metadata) => {
-                return !same_filesystem(store, &store_metadata, ancestor, &ancestor_metadata);
+                return if same_filesystem(store, &store_metadata, ancestor, &ancestor_metadata) {
+                    CheckoutPresence::Gone
+                } else {
+                    CheckoutPresence::Unreachable
+                };
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return true,
+            Err(_) => return CheckoutPresence::Unreachable,
         }
     }
-    true
+    CheckoutPresence::Unreachable
+}
+
+/// Whether the checkout a record names may still be using the store: present,
+/// or absent without proof that it was deleted. See [`checkout_presence`].
+pub fn checkout_is_live_on(store: &Path, workspace_root: &Path) -> bool {
+    checkout_presence(store, workspace_root) != CheckoutPresence::Gone
 }
 
 /// Whether a checkout is still on disk, corroborating absence through its
@@ -3197,7 +3261,7 @@ enum Removal {
 }
 
 fn remove(path: &Path) -> Result<Removal> {
-    match std::fs::remove_file(path) {
+    match unlink_pace::remove_file(path) {
         Ok(()) => Ok(Removal::Removed),
         // A concurrent build may have evicted or replaced it already.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Removal::Missing),
