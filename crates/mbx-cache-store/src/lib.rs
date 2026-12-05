@@ -18,9 +18,9 @@ mod locked;
 use eyre::{Context, Result};
 use locked::LockedPackages;
 use mbx_cache_core::{
-    ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
-    RemoteActionResult, RustcMetadata, TaskActionManifest, is_task_identity,
-    merge_task_action_predictions, task_manifest_actions,
+    ActionPrediction, ActionSlot, BlobClaim, BlobEviction, CacheDigest, CacheDirectory,
+    CapturedOutput, LocalCas, RemoteActionResult, RustcMetadata, TaskActionManifest,
+    is_task_identity, merge_task_action_predictions, task_manifest_actions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2039,17 +2039,25 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 
 /// Evict objects until the store fits within `max_bytes`.
 ///
-/// Objects no live checkout can reach are evicted first, so deleting a worktree
-/// releases what only that worktree needed. Compilations of a registry package
-/// version that no live checkout's `Cargo.lock` names count as unreachable too,
-/// though a manifest still predicts them. Within each class eviction is
-/// least-recently-used by access time, falling back to modification time. A
-/// build that restores a result sets the access time of the result and every
-/// object it names itself, at most once a day, rather than trusting reads to:
-/// APFS, `noatime` and large Windows volumes do not refresh it on a read. So
-/// the order is right to the day, and an object nothing has restored since it
-/// was written ranks by its write. Evicting a live object costs a recompile,
-/// never correctness.
+/// What was stored or used since the last sweep finished goes last, least
+/// recently used first, whether a live checkout roots it or not: a checkout's
+/// task manifest names only the latest build of each invocation, so another
+/// checkout of the same task building it again leaves a result stored minutes
+/// ago rooted by nothing. Older objects no live checkout can reach go first
+/// (including compilations of a registry package version that no live
+/// checkout's `Cargo.lock` names), so deleting a worktree or updating a
+/// dependency releases what only it needed, then older rooted ones; each class
+/// goes least recently used first.
+///
+/// Use is the access time, falling back to modification time. A build that
+/// restores a result sets the access time of the result and every object it
+/// names itself, at most once a day, rather than trusting reads to: APFS,
+/// `noatime` and large Windows volumes do not refresh it on a read. The cache
+/// agent also records the use of every blob it stores, so one published by
+/// cloning a file with an old access time does not rank by its source's. A
+/// result's descriptor blob ranks by the later of its own use and its
+/// result's, since the result goes with it. Evicting a live object costs a
+/// recompile, never correctness.
 pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
     gc_with_mode(
         store,
@@ -2090,13 +2098,16 @@ pub fn gc_dry_run_with_sessions(
 }
 
 #[cfg(test)]
-type DanglingReadHook = Box<dyn FnMut(&Path)>;
+type PathHook = Box<dyn FnMut(&Path)>;
 
 #[cfg(test)]
 thread_local! {
     static ACTION_RECORD_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs after collection finds a record dangling and before it claims it.
-    static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
+    static AFTER_DANGLING_READ: std::cell::RefCell<Option<PathHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs after collection unlinks an object it evicted, before it takes the next.
+    static AFTER_OBJECT_EVICTION: std::cell::RefCell<Option<PathHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -2140,6 +2151,16 @@ fn gc_with_mode(
     outcome.removed_bytes += manifests.removed_bytes;
 
     let mut virtually_removed = already_removed;
+    let cas = LocalCas::new(store);
+    // Every result naming an object this sweep evicts is dropped before the
+    // object goes (`evict_object`), so evicting it frees the result's bytes
+    // as well. Counting them only in the dangling pass kept the store looking
+    // over budget after a result's objects were all gone, and the sweep
+    // evicted a newer object in its place.
+    let mut freed_results = HashSet::new();
+    // Results this sweep dropped with an object it evicted; the dangling pass
+    // has nothing left to do for them.
+    let mut dropped = HashSet::new();
     if live_bytes > max_bytes {
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
@@ -2156,21 +2177,54 @@ fn gc_with_mode(
             store,
             grouped_receipt_actions(store)?,
         ));
-        // `false` sorts first, so unrooted objects go before rooted ones and
-        // each class goes oldest-first. A store with no records at all roots
-        // nothing and this is exactly the LRU it was before.
-        objects.sort_by_cached_key(|entry| (rooted.contains(&entry.path), entry.used));
-        let evicted = evict_objects(&objects, &rooted, live_bytes, max_bytes, |path| {
+        let dependents = results
+            .iter()
+            .filter_map(|entry| {
+                let action = digest_from_path(&entry.path, true)?;
+                Some((cas.path_for(&action).ok()?, entry))
+            })
+            .collect::<HashMap<_, _>>();
+        // A hit refreshes its result and the blobs a restore reads, never the
+        // descriptor blob the result is named after, and the result goes with
+        // that blob; so the descriptor was last used when its result was.
+        let last_use = |entry: &Entry| {
+            dependents
+                .get(&entry.path)
+                .map_or(entry.used, |result| entry.used.max(result.used))
+        };
+        let last_sweep = last_sweep(store);
+        let recent = |entry: &Entry| last_sweep.is_some_and(|swept| last_use(entry) >= swept);
+        // Rootedness orders only the objects nobody used since the last sweep,
+        // so only those can stop `evict_objects` at the protection boundary.
+        for entry in objects.iter().filter(|entry| recent(entry)) {
+            rooted.remove(&entry.path);
+        }
+        // `false` sorts first: older objects before recent ones, and among
+        // older ones unrooted before rooted, each class oldest-first. A store
+        // never swept has no recent objects and one with no records roots
+        // nothing; with neither this is exactly the LRU it was before.
+        objects.sort_by_cached_key(|entry| {
+            (recent(entry), rooted.contains(&entry.path), last_use(entry))
+        });
+        let namers = result_namers(&cas, &results)?;
+        let evicted = evict_objects(&objects, &rooted, &namers, live_bytes, max_bytes, |path| {
+            let named = namers.get(path).map_or(&[][..], Vec::as_slice);
             if dry_run {
                 virtually_removed.insert(path.to_path_buf());
-                Ok(Removal::Removed)
-            } else {
-                remove(path)
+                for result in named {
+                    if dropped.insert(result.path.clone()) {
+                        outcome.removed_action_results += 1;
+                        outcome.removed_bytes += result.size;
+                    }
+                }
+                return Ok(Removal::Removed);
             }
+            evict_object(path, named, &mut dropped, &mut outcome)
         })?;
         live_bytes = evicted.remaining_bytes;
         outcome.removed_objects += evicted.removed_objects;
         outcome.removed_bytes += evicted.removed_bytes;
+        freed_results = evicted.freed_results;
     }
 
     // An action result whose objects are gone can only produce a miss, so drop
@@ -2186,9 +2240,16 @@ fn gc_with_mode(
     // pass planned to drop are accounted for by that pass, and a real run has
     // already deleted them, so neither makes this sweep walk trees.
     let walk_trees = outcome.removed_objects > 0;
-    let cas = LocalCas::new(store);
     let mut trees = HashMap::new();
     for entry in &results {
+        if dropped.contains(&entry.path) {
+            // Dropped with an object this sweep evicted. Its bytes are freed
+            // already, unless a claim it could not take then kept that object.
+            if !freed_results.remove(&entry.path) {
+                live_bytes = live_bytes.saturating_sub(entry.size);
+            }
+            continue;
+        }
         match action_result_is_dangling(
             &cas,
             &entry.path,
@@ -2222,19 +2283,10 @@ fn gc_with_mode(
                     hook(&entry.path);
                 }
             });
-            #[cfg(test)]
-            ACTION_RECORD_CLAIMS.with(|count| count.set(count.get() + 1));
-            match ActionSlot::try_claim(&entry.path) {
-                Err(error) if held_by_another_process(&error) => {
-                    log::debug!(
-                        "could not claim {} for eviction: {error}",
-                        entry.path.display()
-                    );
-                    Removal::Blocked
-                }
-                Err(error) => return Err(error.into()),
-                Ok(None) => Removal::Blocked,
-                Ok(Some(slot)) => match slot.read()? {
+            match claim_record(&entry.path)? {
+                RecordClaim::Held => Removal::Blocked,
+                RecordClaim::Vacant => Removal::Missing,
+                RecordClaim::Claimed(slot) => match slot.read()? {
                     None => Removal::Missing,
                     Some(bytes) => {
                         // A repair may have restored a missing blob since the filter
@@ -2248,35 +2300,35 @@ fn gc_with_mode(
                         )? {
                             continue;
                         }
-                        match slot.remove() {
-                            Ok(true) => Removal::Removed,
-                            Ok(false) => Removal::Missing,
-                            // Open files may prevent deletion on Windows, just
-                            // as they do in the other eviction paths.
-                            Err(error) if held_by_another_process(&error) => {
-                                log::debug!("could not evict {}: {error}", entry.path.display());
-                                Removal::Blocked
-                            }
-                            Err(error) => {
-                                return Err(error).wrap_err_with(|| {
-                                    format!("failed to evict {}", entry.path.display())
-                                });
-                            }
-                        }
+                        remove_record(slot, &entry.path)?
                     }
                 },
             }
         };
         match removal {
             Removal::Removed => {
-                live_bytes = live_bytes.saturating_sub(entry.size);
+                // Bytes the eviction already counted are not freed twice.
+                if !freed_results.remove(&entry.path) {
+                    live_bytes = live_bytes.saturating_sub(entry.size);
+                }
                 outcome.removed_action_results += 1;
                 outcome.removed_bytes += entry.size;
             }
-            Removal::Missing => live_bytes = live_bytes.saturating_sub(entry.size),
+            Removal::Missing => {
+                if !freed_results.remove(&entry.path) {
+                    live_bytes = live_bytes.saturating_sub(entry.size);
+                }
+            }
             Removal::Blocked => {}
         }
     }
+    // A result counted as freed that this pass kept after all -- repaired since
+    // the eviction, or held by another process -- still occupies the store.
+    live_bytes += results
+        .iter()
+        .filter(|entry| freed_results.contains(&entry.path))
+        .map(|entry| entry.size)
+        .sum::<u64>();
 
     let sessions = prune_sessions(store, dry_run, sessions)?;
     outcome.removed_session_streams += sessions.removed_streams;
@@ -2825,6 +2877,18 @@ fn sweep_stamp_is_fresh(stamp: &Path, interval: Duration) -> bool {
         .is_some_and(|since| since < interval)
 }
 
+/// When the last sweep finished, if one ever has.
+///
+/// A collector records completion only after its body returns, so during a
+/// sweep this is the end of the previous one, and everything stored or used
+/// after it is what that sweep never saw. [`claim_sweep`] records before it
+/// collects, so under [`sweep_if_due`] nothing counts as recent.
+fn last_sweep(store: &Path) -> Option<SystemTime> {
+    std::fs::metadata(store.join(SWEEP_STAMP))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
 /// What the checkout registry says about the identities in this store.
 struct CheckoutScan {
     live_identities: BTreeSet<String>,
@@ -3095,32 +3159,12 @@ fn rooted_action_objects(
 ) -> HashSet<PathBuf> {
     let cas = LocalCas::new(store);
     let mut rooted = HashSet::new();
-    let mut visited = BTreeSet::new();
+    let mut trees = HashMap::new();
     for action in actions {
         let Some(result) = read_action_result(store, &action) else {
             continue;
         };
-        root_digest(&cas, &mut rooted, &result.action);
-        if let Some(metadata) = &result.metadata {
-            root_digest(&cas, &mut rooted, metadata);
-            // The metadata blob is a descriptor too: it names the captured
-            // stdout and stderr, and a restore reads both. Stopping at the
-            // descriptor would leave the diagnostics of every action
-            // unrooted -- including the one empty blob that every silent
-            // compilation shares, which is enough on its own to turn a
-            // rooted hit back into a miss.
-            if let Some(rustc) = read_rustc_metadata(&cas, metadata) {
-                root_digest(&cas, &mut rooted, &rustc.stdout);
-                root_digest(&cas, &mut rooted, &rustc.stderr);
-            }
-        }
-        if let Some(output_root) = &result.output_root {
-            root_digest(&cas, &mut rooted, output_root);
-            root_tree(&cas, output_root, &mut rooted, &mut visited);
-            if let Some(state) = stored_state_object(&cas, output_root) {
-                root_digest(&cas, &mut rooted, &state);
-            }
-        }
+        result_objects(&cas, &result, &mut trees, &mut rooted);
     }
     rooted
 }
@@ -3133,28 +3177,103 @@ fn read_action_result(store: &Path, action: &CacheDigest) -> Option<RemoteAction
     serde_json::from_slice(&bytes).ok()
 }
 
-fn root_tree(
+/// Every object a restore of `result` reads, added to `objects`: its action
+/// descriptor, its metadata, and its output tree with every directory and file
+/// in it (plus any attached incremental state object). `trees` keeps each
+/// output tree's objects, so a tree many results share is read once.
+fn result_objects(
     cas: &LocalCas,
-    output_root: &CacheDigest,
-    rooted: &mut HashSet<PathBuf>,
-    visited: &mut BTreeSet<CacheDigest>,
+    result: &RemoteActionResult,
+    trees: &mut HashMap<CacheDigest, Vec<PathBuf>>,
+    objects: &mut impl Extend<PathBuf>,
 ) {
-    let mut pending = vec![output_root.clone()];
+    objects.extend(cas.path_for(&result.action).ok());
+    if let Some(metadata) = &result.metadata {
+        objects.extend(cas.path_for(metadata).ok());
+        // The metadata blob is a descriptor too: it names the captured
+        // stdout and stderr, and a restore reads both. Stopping at the
+        // descriptor would leave the diagnostics of every action
+        // unrooted -- including the one empty blob that every silent
+        // compilation shares, which is enough on its own to turn a
+        // rooted hit back into a miss.
+        if let Some(rustc) = read_rustc_metadata(cas, metadata) {
+            objects.extend(cas.path_for(&rustc.stdout).ok());
+            objects.extend(cas.path_for(&rustc.stderr).ok());
+        }
+    }
+    if let Some(output_root) = &result.output_root {
+        let tree = trees
+            .entry(output_root.clone())
+            .or_insert_with(|| tree_objects(cas, output_root));
+        objects.extend(tree.iter().cloned());
+        if let Some(state) = stored_state_object(cas, output_root) {
+            objects.extend(cas.path_for(&state).ok());
+        }
+    }
+}
+
+/// The objects of the tree `root`: its own directory object, and every
+/// directory and file beneath it.
+fn tree_objects(cas: &LocalCas, root: &CacheDigest) -> Vec<PathBuf> {
+    let mut objects = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![root.clone()];
     while let Some(digest) = pending.pop() {
         if !visited.insert(digest.clone()) {
             continue;
         }
+        objects.extend(cas.path_for(&digest).ok());
         let Some(directory) = read_directory(cas, &digest) else {
             continue;
         };
         for file in &directory.files {
-            root_digest(cas, rooted, &file.digest);
+            objects.extend(cas.path_for(&file.digest).ok());
         }
         for child in &directory.directories {
-            root_digest(cas, rooted, &child.digest);
             pending.push(child.digest.clone());
         }
     }
+    objects
+}
+
+/// The action results in `results` by each object they name (`result_objects`).
+/// A sweep drops these before it unlinks the object (`evict_object`).
+///
+/// A record that is gone, unparseable or held by another process names
+/// nothing here, as in the dangling pass: the first two cannot be restored
+/// from, and the third is left to the sweep after this one.
+fn result_namers<'a>(
+    cas: &LocalCas,
+    results: &'a [Entry],
+) -> Result<HashMap<PathBuf, Vec<&'a Entry>>> {
+    let mut namers = HashMap::<PathBuf, Vec<&Entry>>::new();
+    let mut trees = HashMap::new();
+    let mut named = BTreeSet::new();
+    for entry in results {
+        let bytes = match mbx_cache_core::read_untouched(&entry.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if held_by_another_process(&error) => {
+                log::debug!(
+                    "could not inspect {} for eviction: {error}",
+                    entry.path.display()
+                );
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("failed to read {}", entry.path.display()));
+            }
+        };
+        let Ok(result) = serde_json::from_slice::<RemoteActionResult>(&bytes) else {
+            continue;
+        };
+        result_objects(cas, &result, &mut trees, &mut named);
+        for object in std::mem::take(&mut named) {
+            namers.entry(object).or_default().push(entry);
+        }
+    }
+    Ok(namers)
 }
 
 fn read_rustc_metadata(cas: &LocalCas, digest: &CacheDigest) -> Option<RustcMetadata> {
@@ -3183,9 +3302,111 @@ fn read_directory(cas: &LocalCas, digest: &CacheDigest) -> Option<CacheDirectory
     serde_json::from_slice(&bytes).ok()
 }
 
-fn root_digest(cas: &LocalCas, rooted: &mut HashSet<PathBuf>, digest: &CacheDigest) {
-    if let Ok(path) = cas.path_for(digest) {
-        rooted.insert(path);
+/// Evict one object so that no reader finds a result naming it once it is
+/// gone: each action result in `named` is claimed and dropped first, and the
+/// object is unlinked only when none is left. A result another
+/// process holds keeps the object, as a held object does, and what was dropped
+/// before it is only a miss.
+///
+/// An object a producer leases is kept: the producer stored it and has not yet
+/// published the result naming it (law `in_flight_kept`, setting `lease`). The
+/// sweep's claim holds the object exclusively from before its results go until
+/// it is unlinked, so no producer leases it in between.
+fn evict_object(
+    path: &Path,
+    named: &[&Entry],
+    dropped: &mut HashSet<PathBuf>,
+    outcome: &mut GcOutcome,
+) -> Result<Removal> {
+    let eviction = match BlobEviction::try_claim(path) {
+        Ok(BlobClaim::Leased) => return Ok(Removal::Blocked),
+        Ok(BlobClaim::Missing) => None,
+        Ok(BlobClaim::Claimed(eviction)) => Some(eviction),
+        // As in `remove`: Windows refuses to open a file another process
+        // holds without sharing it.
+        Err(error) if held_by_another_process(&error) => {
+            log::debug!("could not claim {} for eviction: {error}", path.display());
+            return Ok(Removal::Blocked);
+        }
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("failed to claim {} for eviction", path.display()));
+        }
+    };
+    for result in named {
+        if dropped.contains(&result.path) {
+            continue;
+        }
+        match claim_record(&result.path)? {
+            RecordClaim::Held => return Ok(Removal::Blocked),
+            RecordClaim::Vacant => {}
+            RecordClaim::Claimed(slot) => match remove_record(slot, &result.path)? {
+                Removal::Removed => {
+                    outcome.removed_action_results += 1;
+                    outcome.removed_bytes += result.size;
+                }
+                Removal::Missing => {}
+                Removal::Blocked => return Ok(Removal::Blocked),
+            },
+        }
+        dropped.insert(result.path.clone());
+    }
+    let removal = match eviction.map(BlobEviction::remove) {
+        // A writer renamed a fresh copy over the blob since the claim, and a
+        // producer may lease it: it stays.
+        Some(Ok(false)) => {
+            log::debug!("{} was replaced while claimed for eviction", path.display());
+            Removal::Blocked
+        }
+        Some(unlinked) => removal(unlinked.map(|_| ()), path)?,
+        None => Removal::Missing,
+    };
+    #[cfg(test)]
+    if removal == Removal::Removed {
+        AFTER_OBJECT_EVICTION.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+    Ok(removal)
+}
+
+/// An action record the sweep tried to claim for removal.
+enum RecordClaim {
+    /// Another process holds it.
+    Held,
+    /// There is no record at the path.
+    Vacant,
+    Claimed(ActionSlot),
+}
+
+fn claim_record(path: &Path) -> Result<RecordClaim> {
+    #[cfg(test)]
+    ACTION_RECORD_CLAIMS.with(|count| count.set(count.get() + 1));
+    match ActionSlot::try_claim(path) {
+        Err(error) if held_by_another_process(&error) => {
+            log::debug!("could not claim {} for eviction: {error}", path.display());
+            Ok(RecordClaim::Held)
+        }
+        Err(error) => Err(error.into()),
+        Ok(None) => Ok(RecordClaim::Held),
+        Ok(Some(slot)) if slot.is_vacant() => Ok(RecordClaim::Vacant),
+        Ok(Some(slot)) => Ok(RecordClaim::Claimed(slot)),
+    }
+}
+
+fn remove_record(slot: ActionSlot, path: &Path) -> Result<Removal> {
+    match slot.remove() {
+        Ok(true) => Ok(Removal::Removed),
+        Ok(false) => Ok(Removal::Missing),
+        // Open files may prevent deletion on Windows, just as they do in the
+        // other eviction paths.
+        Err(error) if held_by_another_process(&error) => {
+            log::debug!("could not evict {}: {error}", path.display());
+            Ok(Removal::Blocked)
+        }
+        Err(error) => Err(error).wrap_err_with(|| format!("failed to evict {}", path.display())),
     }
 }
 
@@ -3197,7 +3418,12 @@ enum Removal {
 }
 
 fn remove(path: &Path) -> Result<Removal> {
-    match std::fs::remove_file(path) {
+    removal(std::fs::remove_file(path), path)
+}
+
+/// What an unlink of `path` did.
+fn removal(unlinked: std::io::Result<()>, path: &Path) -> Result<Removal> {
+    match unlinked {
         Ok(()) => Ok(Removal::Removed),
         // A concurrent build may have evicted or replaced it already.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Removal::Missing),
@@ -3218,13 +3444,17 @@ struct ObjectEvictions {
     removed_objects: u64,
     removed_bytes: u64,
     remaining_bytes: u64,
+    /// Results named by an object this pass evicted, already counted as freed.
+    freed_results: HashSet<PathBuf>,
 }
 
 /// Evict sorted objects without crossing the checkout-protection boundary
-/// when an unrooted object cannot be removed.
+/// when an unrooted object cannot be removed. `namers` maps an object to the
+/// results naming it, which go with it.
 fn evict_objects(
     objects: &[Entry],
     rooted: &HashSet<PathBuf>,
+    namers: &HashMap<PathBuf, Vec<&Entry>>,
     mut live_bytes: u64,
     max_bytes: u64,
     mut remove_file: impl FnMut(&Path) -> Result<Removal>,
@@ -3242,13 +3472,21 @@ fn evict_objects(
             // invert the protection ordering this collector promises.
             break;
         }
-        match remove_file(&entry.path)? {
+        let removal = remove_file(&entry.path)?;
+        if matches!(removal, Removal::Removed | Removal::Missing) {
+            live_bytes = live_bytes.saturating_sub(entry.size);
+            for result in namers.get(&entry.path).into_iter().flatten() {
+                if outcome.freed_results.insert(result.path.clone()) {
+                    live_bytes = live_bytes.saturating_sub(result.size);
+                }
+            }
+        }
+        match removal {
             Removal::Removed => {
-                live_bytes = live_bytes.saturating_sub(entry.size);
                 outcome.removed_objects += 1;
                 outcome.removed_bytes += entry.size;
             }
-            Removal::Missing => live_bytes = live_bytes.saturating_sub(entry.size),
+            Removal::Missing => {}
             Removal::Blocked if !is_rooted => blocked_unrooted = true,
             Removal::Blocked => {}
         }

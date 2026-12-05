@@ -1838,6 +1838,63 @@ fn keeps_the_store_under_its_budget_evicting_oldest_first() {
     assert!(cas.find(&recent).unwrap().is_some());
 }
 
+/// An action result dies with its descriptor blob: the sweep's dangling pass
+/// drops it. Counting its bytes only then left the store looking over budget
+/// once every object of the older result was gone, so the sweep evicted an
+/// object of the newer result as well, which then missed on its next lookup.
+#[test]
+fn evicting_a_results_descriptor_frees_the_result_with_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let cas = LocalCas::new(store);
+    let results = LocalActionCache::new(store);
+    let size = |path: PathBuf| std::fs::metadata(path).unwrap().len();
+    let old_output = store_object(store, b"old output bytes");
+    let old = store_result(store, "old action", std::slice::from_ref(&old_output));
+    let new_output = store_object(store, b"new output bytes");
+    let new = store_result(store, "new action", std::slice::from_ref(&new_output));
+    let old_root = results.find(&old).unwrap().unwrap().output_root.unwrap();
+    let new_root = results.find(&new).unwrap().unwrap().output_root.unwrap();
+    let old_objects = [&old, &old_root, &old_output];
+    let new_objects = [&new, &new_root, &new_output];
+    for digest in old_objects {
+        age(store, digest, Duration::from_secs(2 * 60 * 60));
+    }
+    for digest in new_objects {
+        age(store, digest, Duration::from_secs(60));
+    }
+    // A descriptor ranks by its result's use too, so the records are aged with
+    // their objects: neither result has been hit since it was stored.
+    age_result(store, &old, Duration::from_secs(2 * 60 * 60));
+    age_result(store, &new, Duration::from_secs(60));
+    let total = stats(store).unwrap().total_bytes();
+    let old_bytes = old_objects
+        .iter()
+        .map(|digest| size(cas.path_for(digest).unwrap()))
+        .sum::<u64>()
+        + size(results.path_for(&old).unwrap());
+
+    let outcome = gc(store, total - old_bytes).unwrap();
+
+    assert!(
+        results.find(&old).unwrap().is_none(),
+        "the older result is collected"
+    );
+    assert!(
+        results.find(&new).unwrap().is_some(),
+        "the newer result is kept"
+    );
+    for digest in new_objects {
+        assert!(
+            cas.find(digest).unwrap().is_some(),
+            "the newer result's objects are kept"
+        );
+    }
+    assert_eq!(outcome.removed_objects, 3);
+    assert_eq!(outcome.removed_action_results, 1);
+    assert_eq!(outcome.remaining_bytes, total - old_bytes);
+}
+
 #[test]
 fn leaves_a_store_within_budget_alone() {
     let directory = tempfile::tempdir().unwrap();
@@ -1884,7 +1941,7 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
     let rooted = HashSet::from([protected.clone()]);
     let mut attempted = Vec::new();
 
-    let outcome = evict_objects(&objects, &rooted, 30, 5, |path| {
+    let outcome = evict_objects(&objects, &rooted, &HashMap::new(), 30, 5, |path| {
         attempted.push(path.to_path_buf());
         Ok(if path == locked {
             Removal::Blocked
@@ -1901,6 +1958,7 @@ fn a_blocked_unrooted_object_does_not_cost_a_rooted_one() {
             removed_objects: 1,
             removed_bytes: 10,
             remaining_bytes: 20,
+            freed_results: HashSet::new(),
         },
         "a locked unrooted blob should leave the store over budget before protected objects are evicted"
     );
@@ -2120,15 +2178,29 @@ fn assert_survivors(store: &Path, outputs: &[(&CacheDigest, bool)]) {
     }
     let spare = store_object(store, b"unrooted spare");
     age(store, &spare, Duration::from_secs(60 * 60));
-    // Evict everything nothing roots, and nothing more.
+    // Evict everything nothing roots (including the action results dropped
+    // alongside those unrooted objects), and nothing more.
     let unrooted: u64 = outputs
         .iter()
         .filter(|(_, survives)| !survives)
         .map(|(output, _)| output.size)
         .sum();
+    let results = walk_files(&store.join(ACTION_RESULTS_DIR)).unwrap();
+    let namers = result_namers(&cas, &results).unwrap();
+    let unrooted_results: u64 = outputs
+        .iter()
+        .filter(|(_, survives)| !survives)
+        .flat_map(|(output, _)| {
+            let path = cas.path_for(output).unwrap();
+            namers.get(&path).into_iter().flatten()
+        })
+        .map(|entry| (entry.path.clone(), entry.size))
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .sum();
     gc(
         store,
-        stats(store).unwrap().total_bytes() - unrooted - spare.size,
+        stats(store).unwrap().total_bytes() - unrooted - unrooted_results - spare.size,
     )
     .unwrap();
     for (index, (output, survives)) in outputs.iter().enumerate() {
@@ -3178,6 +3250,10 @@ mod action_record_locking {
         );
     }
 
+    /// A tree file another process removed is found missing by the dangling pass, which walks trees
+    /// in a sweep that evicted something. A writer can restore the file between that lock-free read
+    /// and the claim; the check repeated under the lock must see it and keep the record. A file the
+    /// sweep itself evicts takes the records naming it first (`evict_object`).
     #[test]
     fn gc_keeps_a_record_whose_missing_tree_file_was_restored_after_the_filter() {
         let directory = tempfile::tempdir().unwrap();
@@ -3185,12 +3261,14 @@ mod action_record_locking {
         let contents = [7_u8; 4096];
         let file = store_object(store, &contents);
         let action = store_result(store, "repaired tree", std::slice::from_ref(&file));
-        age(store, &file, Duration::from_secs(3600));
+        let unrelated = store_object(store, &[9_u8; 4096]);
+        age(store, &unrelated, Duration::from_secs(3600));
         let cache = LocalActionCache::new(store);
         let record = cache.path_for(&action).unwrap();
-        let before = stats(store).unwrap();
         let cas = LocalCas::new(store);
         let missing_path = cas.path_for(&file).unwrap();
+        std::fs::remove_file(&missing_path).unwrap();
+        let before = stats(store).unwrap();
         let repaired = std::rc::Rc::new(std::cell::Cell::new(false));
         let repaired_in_hook = repaired.clone();
         AFTER_DANGLING_READ.with(|hook| {
@@ -3973,5 +4051,128 @@ fn configured_session_limits_and_live_lock_apply_to_real_and_dry_gc() {
             .unwrap()
             .removed_session_streams,
         1
+    );
+}
+
+/// Backdate a result and every object it names, as if it was stored `ago`
+/// and nothing has used it since.
+fn age_stored_result(store: &Path, action: &CacheDigest, ago: Duration) {
+    let cas = LocalCas::new(store);
+    let results = LocalActionCache::new(store);
+    let root = results.find(action).unwrap().unwrap().output_root.unwrap();
+    let tree: CacheDirectory =
+        serde_json::from_slice(&std::fs::read(cas.path_for(&root).unwrap()).unwrap()).unwrap();
+    let outputs = tree.files.into_iter().map(|file| file.digest);
+    for digest in [action.clone(), root].into_iter().chain(outputs) {
+        age(store, &digest, ago);
+    }
+    age_result(store, action, ago);
+}
+
+/// Record that the last sweep finished `ago`.
+fn stamp_last_sweep(store: &Path, ago: Duration) {
+    record_sweep(store).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(store.join(SWEEP_STAMP))
+        .unwrap()
+        .set_modified(SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// The bytes a result and the objects it names hold in the store.
+fn result_bytes(store: &Path, action: &CacheDigest) -> u64 {
+    let cas = LocalCas::new(store);
+    let results = LocalActionCache::new(store);
+    let size = |path: PathBuf| std::fs::metadata(path).unwrap().len();
+    let root = results.find(action).unwrap().unwrap().output_root.unwrap();
+    let tree: CacheDirectory =
+        serde_json::from_slice(&std::fs::read(cas.path_for(&root).unwrap()).unwrap()).unwrap();
+    [action.clone(), root]
+        .into_iter()
+        .chain(tree.files.into_iter().map(|file| file.digest))
+        .map(|digest| size(cas.path_for(&digest).unwrap()))
+        .sum::<u64>()
+        + size(results.path_for(action).unwrap())
+}
+
+/// A result stored since the last sweep outlives an older rooted one.
+///
+/// Two live checkouts of one task build the same invocation, and the later
+/// build's prediction replaces the earlier one in the task's manifest, so the
+/// earlier result is rooted by nothing. On 2026-11-10 a sweep evicted the
+/// `containium` binary (216.6 MB) 35 minutes after a build stored it, and
+/// the next gate built it again: every unrooted object went before any
+/// rooted one, whatever its age.
+#[test]
+fn a_result_stored_since_the_last_sweep_outlives_an_older_rooted_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let [owner, first, second] = ["owner", "first", "second"].map(|name| {
+        let checkout = directory.path().join(name);
+        std::fs::create_dir_all(&checkout).unwrap();
+        checkout
+    });
+    let old_output = store_object(&store, b"old output bytes");
+    let old = store_result(&store, "old action", std::slice::from_ref(&old_output));
+    record_build(&store, &"c".repeat(64), &owner, std::slice::from_ref(&old));
+    age_stored_result(&store, &old, Duration::from_secs(3 * 60 * 60));
+    stamp_last_sweep(&store, Duration::from_secs(50 * 60));
+
+    let task = "d".repeat(64);
+    let fresh_output = store_object(&store, b"new output bytes");
+    let fresh = store_result(&store, "new action", std::slice::from_ref(&fresh_output));
+    record_build(&store, &task, &first, std::slice::from_ref(&fresh));
+    age_stored_result(&store, &fresh, Duration::from_secs(35 * 60));
+    let later = store_result(&store, "later action", &[]);
+    record_build(&store, &task, &second, std::slice::from_ref(&later));
+    assert_eq!(result_bytes(&store, &old), result_bytes(&store, &fresh));
+
+    let total = stats(&store).unwrap().total_bytes();
+    gc(&store, total - result_bytes(&store, &old)).unwrap();
+
+    let results = LocalActionCache::new(&store);
+    assert!(
+        results.find(&fresh).unwrap().is_some(),
+        "the result stored since the last sweep is kept"
+    );
+    assert!(
+        LocalCas::new(&store).find(&fresh_output).unwrap().is_some(),
+        "and so is its output"
+    );
+    assert!(
+        results.find(&old).unwrap().is_none(),
+        "the rooted result nobody used since the last sweep goes instead"
+    );
+}
+
+/// A hit refreshes its result and the blobs its restore reads, but nothing
+/// reads the descriptor blob the result is named after, and the result goes
+/// with that blob. Ranked by its own use the descriptor of a result hit a
+/// minute ago looked as old as its first store, and the sweep took it first.
+#[test]
+fn a_result_hit_a_minute_ago_keeps_its_descriptor() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let hit_output = store_object(store, b"hit output bytes");
+    let hit = store_result(store, "hit action", std::slice::from_ref(&hit_output));
+    age_stored_result(store, &hit, Duration::from_secs(60));
+    age(store, &hit, Duration::from_secs(3 * 60 * 60));
+    let cold_output = store_object(store, b"old output bytes");
+    let cold = store_result(store, "old action", std::slice::from_ref(&cold_output));
+    age_stored_result(store, &cold, Duration::from_secs(2 * 60 * 60));
+    assert_eq!(result_bytes(store, &hit), result_bytes(store, &cold));
+
+    let total = stats(store).unwrap().total_bytes();
+    gc(store, total - result_bytes(store, &cold)).unwrap();
+
+    let results = LocalActionCache::new(store);
+    assert!(
+        results.find(&hit).unwrap().is_some(),
+        "the result hit a minute ago is kept"
+    );
+    assert!(
+        results.find(&cold).unwrap().is_none(),
+        "the result nobody used for two hours goes instead"
     );
 }

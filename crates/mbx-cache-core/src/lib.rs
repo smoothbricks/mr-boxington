@@ -39,6 +39,7 @@ use url::Url;
 
 pub mod action_slot;
 mod agent;
+mod blob_lease;
 mod client;
 mod imds;
 mod local;
@@ -62,6 +63,7 @@ pub use agent::{
     generation_task_identity, is_task_identity, merge_task_action_predictions,
     task_manifest_actions,
 };
+pub use blob_lease::{BlobClaim, BlobEviction, BlobLease};
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};
 pub use local::{

@@ -1,9 +1,9 @@
 use crate::uploads::{ConnectionUploads, UploadQueue, UploadSink};
 use crate::{
-    ActionPrediction, ActionPromiseCompletion, ActionPromiseState, CacheDigest, CacheDirectory,
-    LocalActionCache, LocalCas, MAX_STAGED_BLOB_PACK_BYTES, ManifestPutOutcome, RemoteActionResult,
-    RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest, blob_pack_chunk,
-    canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
+    ActionPrediction, ActionPromiseCompletion, ActionPromiseState, BlobLease, CacheDigest,
+    CacheDirectory, LocalActionCache, LocalCas, MAX_STAGED_BLOB_PACK_BYTES, ManifestPutOutcome,
+    RemoteActionResult, RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest,
+    blob_pack_chunk, canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
 };
 use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
@@ -2698,7 +2698,29 @@ impl CacheAgent {
         let path = {
             let lock = self.write_lock(digest);
             let _guard = lock.lock().await;
-            if let Some(path) = self.find_verified_blob(digest)? {
+            let (path, lease) = self.store_leased(digest, source, link)?;
+            connection.hold_lease(digest.clone(), lease);
+            path
+        };
+        // The object is durable locally, so the build has what it needs and the
+        // remote publication can happen after this request returns.
+        if let Some(uploads) = &self.uploads {
+            uploads.queue_blob(digest, path.clone(), connection);
+        }
+        Ok(AgentResponse::Stored { path })
+    }
+
+    /// Store `digest` and lease it, so a sweep leaves it until this
+    /// connection publishes the result naming it (`crate::BlobLease`). A sweep
+    /// can take the blob between the store and the lease; it is stored again.
+    fn store_leased(
+        &self,
+        digest: &CacheDigest,
+        source: &Path,
+        link: bool,
+    ) -> Result<(PathBuf, BlobLease)> {
+        for _ in 0..8 {
+            let path = if let Some(path) = self.find_verified_blob(digest)? {
                 path
             } else {
                 let timer = AtomicDurationTimer::start(&self.stats.local_cas_write_duration_ns);
@@ -2710,19 +2732,26 @@ impl CacheAgent {
                 let path = stored.inspect_err(|error| self.report_space_refusal(error))?;
                 drop(timer);
                 self.remember_verified_blob(digest, &path);
+                // A blob published by cloning its source carries that source's
+                // access time, weeks old for an `OUT_DIR` file Cargo copied from
+                // the checkout, and eviction would take it for the store's
+                // coldest before any build restored it. Storing it is a use.
+                self.cas.record_use(digest, SystemTime::now());
                 self.stats.stores.fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .stored_bytes
                     .fetch_add(digest.size, Ordering::Relaxed);
                 path
+            };
+            if let Some(lease) = self.cas.lease(digest)? {
+                return Ok((path, lease));
             }
-        };
-        // The object is durable locally, so the build has what it needs and the
-        // remote publication can happen after this request returns.
-        if let Some(uploads) = &self.uploads {
-            uploads.queue_blob(digest, path.clone(), connection);
+            self.verified_blobs.lock().unwrap().remove(digest);
         }
-        Ok(AgentResponse::Stored { path })
+        bail!(
+            "a sweep kept evicting blob {} between its store and its lease",
+            digest.hash
+        )
     }
 
     /// Warn the first time this session's store refuses an object to keep
@@ -2866,16 +2895,22 @@ impl CacheAgent {
     async fn store_action_result(
         &self,
         result: &RemoteActionResult,
-        connection: &ConnectionUploads,
+        connection: &mut ConnectionUploads,
     ) -> Result<AgentResponse> {
-        let path = {
+        let stored = {
             let publication = self.publication_lock(&result.action);
             let _guard = publication.lock().await;
-            let path = self.actions.store(result)?;
-            // A result this session produced replaces whatever it prefetched.
-            self.first_uses.produced(&result.action);
-            path
+            let stored = self.actions.store(result);
+            if stored.is_ok() {
+                // A result this session produced replaces whatever it prefetched.
+                self.first_uses.produced(&result.action);
+            }
+            stored
         };
+        // Published, the result names the blobs; refused, the producer gives
+        // them up. Either way the connection's leases have done their work.
+        connection.release_leases();
+        let path = stored?;
         self.stored_results
             .lock()
             .unwrap()
