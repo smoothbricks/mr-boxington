@@ -3,16 +3,16 @@
 use crate::ar::ArDeterminism;
 use crate::materialize::{
     apply_file_mode, denormalize_output_text, file_mode, find_blobs,
-    normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob, record_action_hit,
-    replay_bytes, staging_directory, validate_file_mode,
+    normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob,
+    record_action_hit_with_diagnostic, replay_bytes, staging_directory, validate_file_mode,
 };
 use crate::session;
 use eyre::{Context as _, Result, bail};
 use mbx_cache_core::{
-    ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheDirectoryNode,
-    CacheFileNode, CacheSymlinkNode, FileDigestCache, FileDigestResolution, FileDigestScope,
-    FileIdentity, NoFileDigestCache, RecordedFileDigest, RemoteActionResult, RestoreStats,
-    canonical_json, digest_file, digest_file_validated,
+    ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory,
+    CacheDirectoryNode, CacheFileNode, CacheSymlinkNode, FileDigestCache, FileDigestResolution,
+    FileDigestScope, FileIdentity, NoFileDigestCache, RecordedFileDigest, RemoteActionResult,
+    RestoreStats, canonical_json, digest_file, digest_file_validated,
 };
 use mbx_cache_rustc::PathMapping;
 use serde::{Deserialize, Serialize};
@@ -40,11 +40,27 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// their runs.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
+/// What a build-script run is predicted under: the compiled script, and the
+/// target Cargo runs it for. One host binary serves every target, but the
+/// variables it declares are often named for the target (`CC_<target>`,
+/// `CFLAGS_<target>`), so a native and a cross build of one checkout record
+/// different input sets. Sharing one prediction made each overwrite the
+/// other's, and every run then looked up the other target's key and missed.
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
     binary_action: &'a CacheDigest,
     kind: &'static str,
+    target: Option<&'a str>,
     version: u8,
+}
+
+fn invocation_digest(binary_action: &CacheDigest, target: Option<&str>) -> Result<CacheDigest> {
+    Ok(CacheDigest::blake3(&canonical_json(&Invocation {
+        binary_action,
+        kind: ADAPTER,
+        target,
+        version: 2,
+    })?))
 }
 
 #[derive(Debug, Serialize)]
@@ -504,34 +520,38 @@ pub(crate) fn run() -> Result<ExitCode> {
     if binary_action.validate().is_err() || canonical_json(&binary_action)? != action_bytes {
         bail!("build-script binary action is not canonical");
     }
-    let invocation_bytes = canonical_json(&Invocation {
-        binary_action: &binary_action,
-        kind: ADAPTER,
-        version: 1,
-    })?;
-    let invocation = CacheDigest::blake3(&invocation_bytes);
+    let invocation = invocation_digest(&binary_action, std::env::var("TARGET").ok().as_deref())?;
     let head = checkout_head();
+    let label = stats_label();
 
     // Whether the run below follows a lookup. The agent counted that lookup,
     // so the run is its miss; without one the run was never consulted.
     let mut looked_up = false;
+    // The key this run is recorded under: the one it looked up, until it
+    // publishes under the one its own declarations name, as rustc's are.
+    let mut diagnostic = None;
     if let Some(prediction) = find_prediction(&invocation)?
         && !prediction_predates_commit_check(&prediction, &head)
-        && let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)?
+        && let Some(keyed) = build_action(&binary_action, &prediction, &head)?
     {
         looked_up = true;
         // A result that fails to restore is a miss like any other: running the
         // script republishes it, where bypassing would leave it broken.
-        match restore(&action, &action_bytes, &prediction) {
+        match restore(&keyed.digest, &keyed.bytes, &prediction) {
             Ok(Some(restored)) => {
-                record_action_hit(&action, restored.stats, &stats_label());
+                record_action_hit_with_diagnostic(
+                    &keyed.digest,
+                    restored.stats,
+                    &label,
+                    Some(keyed.diagnostic),
+                );
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the
                 // cumulative manifest. Keep a restored script in that receipt
                 // so the next CI job can look it up too. Recording is only
                 // bookkeeping after its output reached Cargo: a failure must
                 // not run an already-restored script a second time.
-                if let Err(error) = record_prediction(invocation, action, &prediction) {
+                if let Err(error) = record_prediction(invocation, keyed.digest, &prediction) {
                     session::report_shim_warning(&format!(
                         "restored build-script prediction was not recorded: {error:#}"
                     ));
@@ -543,6 +563,7 @@ pub(crate) fn run() -> Result<ExitCode> {
                 "build-script result was not restored: {error:#}"
             )),
         }
+        diagnostic = Some(keyed.diagnostic);
     }
     if !looked_up {
         session::record_unconsulted();
@@ -557,22 +578,47 @@ pub(crate) fn run() -> Result<ExitCode> {
     let output = command
         .output()
         .wrap_err("failed to execute the build script")?;
-    session::record_compiler_invocation(
+    let duration_ns = crate::util::duration_ns(started.elapsed());
+    let replayed = replay_bytes(&output.stdout, &output.stderr);
+    if replayed.is_ok() && output.status.success() {
+        store_run(
+            &binary_action,
+            invocation,
+            &head,
+            &output,
+            started_at,
+            &mut diagnostic,
+        );
+    }
+    session::record_compiler_invocation_with_diagnostic(
         if looked_up { "miss" } else { "unconsulted" },
-        Some(&stats_label()),
-        crate::util::duration_ns(started.elapsed()),
+        Some(&label),
+        duration_ns,
+        diagnostic,
     );
-    replay_bytes(&output.stdout, &output.stderr)?;
+    replayed?;
     if !output.status.success() {
         return Ok(crate::materialize::exit_code(output.status));
     }
+    Ok(ExitCode::SUCCESS)
+}
 
+/// Publish a successful run's result under the key its declarations name, and
+/// record that key's diagnostic in `diagnostic` once it is published.
+fn store_run(
+    binary_action: &CacheDigest,
+    invocation: CacheDigest,
+    head: &CheckoutHead,
+    output: &std::process::Output,
+    started_at: SystemTime,
+    diagnostic: &mut Option<ActionDiagnostic>,
+) {
     let caching = (|| -> Result<()> {
-        let CheckoutHead::Read(commit) = &head else {
+        let CheckoutHead::Read(commit) = head else {
             record_bypass("build-script-unreadable-head");
             return Ok(());
         };
-        if checkout_head() != head {
+        if checkout_head() != *head {
             // The script may have read either commit, so the output cannot be
             // searched for the one it embeds.
             record_bypass("build-script-head-moved");
@@ -583,7 +629,7 @@ pub(crate) fn run() -> Result<ExitCode> {
             record_bypass("build-script-always-rerun");
             return Ok(());
         };
-        let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)? else {
+        let Some(keyed) = build_action(binary_action, &prediction, head)? else {
             record_bypass("build-script-always-rerun");
             return Ok(());
         };
@@ -594,8 +640,9 @@ pub(crate) fn run() -> Result<ExitCode> {
             record_bypass("build-script-wrote-its-inputs");
             return Ok(());
         }
-        publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
-        record_prediction(invocation, action, &prediction)
+        publish(&keyed.digest, &keyed.bytes, &output.stdout, &output.stderr)?;
+        *diagnostic = Some(keyed.diagnostic);
+        record_prediction(invocation, keyed.digest, &prediction)
     })();
     if let Err(error) = caching {
         // The script has already run and its streams have already reached
@@ -603,7 +650,6 @@ pub(crate) fn run() -> Result<ExitCode> {
         // duplicate arbitrary side effects and every emitted directive.
         session::report_unstored("build-script result", &error);
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn record_bypass(kind: &str) {
@@ -1004,7 +1050,7 @@ fn build_action(
     binary_action: &CacheDigest,
     prediction: &Prediction,
     head: &CheckoutHead,
-) -> Result<Option<(Vec<u8>, CacheDigest)>> {
+) -> Result<Option<KeyedAction>> {
     let head = match (prediction.head, head) {
         (false, _) => None,
         (true, CheckoutHead::Read(commit)) => Some(commit.as_deref()),
@@ -1097,7 +1143,7 @@ fn build_action(
         .map(|out_dir| execution_profile(Path::new(&out_dir), &mappings))
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
-    let bytes = canonical_json(&Action {
+    let action = Action {
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,
@@ -1111,9 +1157,100 @@ fn build_action(
         out_dir: out_dir.as_deref(),
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
-    })?;
+    };
+    let bytes = canonical_json(&action)?;
     let digest = CacheDigest::blake3(&bytes);
-    Ok(Some((bytes, digest)))
+    let diagnostic = action_diagnostic(&action, &digest)?;
+    Ok(Some(KeyedAction {
+        bytes,
+        digest,
+        diagnostic,
+    }))
+}
+
+/// A build-script run's key: the bytes hashed, their digest, and the same key
+/// in named parts for session history.
+struct KeyedAction {
+    bytes: Vec<u8>,
+    digest: CacheDigest,
+    diagnostic: ActionDiagnostic,
+}
+
+/// The parts of a run's key as session history records them, so `mbx explain
+/// --last` and `mbx analyze` name what changed since the run's last recording
+/// as they do for a compilation (`rustc::action_diagnostic`). Only digests are
+/// kept, never values.
+///
+/// Every field of [`Action`] is destructured, so a field added to the key
+/// cannot be left out of its diagnostic. Cargo's variables and the ones the
+/// script declared are read from one environment, so they share the
+/// `environment` names that `mbx analyze` reports as changed variables.
+fn action_diagnostic(action: &Action, digest: &CacheDigest) -> Result<ActionDiagnostic> {
+    let Action {
+        archive_timestamps,
+        binary_action,
+        cargo_environment,
+        checkout,
+        embedded_roots,
+        environment,
+        head,
+        inputs,
+        kind,
+        link_dirs,
+        out_dir,
+        profile,
+        version,
+    } = action;
+    let mut components = BTreeMap::from([
+        ("compilation unit".to_string(), run_unit()?),
+        ("build script binary".into(), key_part(binary_action)?),
+        ("archive timestamps".into(), key_part(archive_timestamps)?),
+        ("checkout".into(), key_part(checkout)?),
+        ("embedded roots".into(), key_part(embedded_roots)?),
+        ("head".into(), key_part(head)?),
+        ("link dirs".into(), key_part(link_dirs)?),
+        ("out dir".into(), key_part(out_dir)?),
+        ("profile".into(), key_part(profile)?),
+        ("action model".into(), key_part(&(kind, version))?),
+    ]);
+    for (name, value) in cargo_environment.iter().chain(environment.iter()) {
+        components.insert(format!("environment {name}"), key_part(value)?);
+    }
+    let inputs = inputs
+        .iter()
+        .map(|(path, state)| Ok((path.clone(), key_part(state)?)))
+        .collect::<Result<_>>()?;
+    Ok(ActionDiagnostic {
+        action: digest.clone(),
+        components,
+        inputs,
+    })
+}
+
+fn key_part(value: &impl Serialize) -> Result<CacheDigest> {
+    Ok(CacheDigest::blake3(&canonical_json(value)?))
+}
+
+/// Which build-script run this is, across builds and checkouts of one project:
+/// the package directory and the target the script runs for. A changed script
+/// binary, variable, or input then reads as a change to the same run rather
+/// than as a run never seen before. The package directory is spelled as every
+/// checkout spells it; Cargo's own variable in the key is no use here, since it
+/// normalizes to its own placeholder, the same for every package. Nothing here
+/// can fail the run's key: Cargo always names the package directory, and a
+/// diagnostic that lacked it would only compare less precisely.
+fn run_unit() -> Result<CacheDigest> {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").ok();
+    let mappings = build_script_mappings_with_env(|name| {
+        (!matches!(name, "OUT_DIR" | "CARGO_MANIFEST_DIR"))
+            .then(|| std::env::var_os(name).map(PathBuf::from))
+            .flatten()
+    });
+    key_part(&(
+        ADAPTER,
+        manifest.map(|manifest| normalize_environment_value(&manifest, &mappings)),
+        std::env::var("TARGET").ok(),
+    ))
 }
 
 /// Cargo's build-script declarations also invalidate the package's rustc
@@ -1253,10 +1390,17 @@ impl CompilationInputs {
             } else if let Some(name) = directive.strip_prefix("rerun-if-env-changed=")
                 && !name.is_empty()
             {
+                // A variable the shim shares (OUT_DIR and each name
+                // MBX_SHARE_ENV lists) is read as the build gave it: the shim
+                // swaps in its stable copy after this digest is taken and
+                // before `verify` takes it again.
+                let shared = crate::out_dir::shared_names()
+                    .iter()
+                    .any(|shared| shared == name);
                 let value = if name == "OUT_DIR" {
                     Some(self.out_dir.as_os_str().to_owned())
                 } else {
-                    std::env::var_os(name)
+                    crate::out_dir::given_value(name)
                 }
                 .map(|value| {
                     value
@@ -1264,10 +1408,11 @@ impl CompilationInputs {
                         .map_err(|_| eyre::eyre!("environment input is not UTF-8: {name}"))
                 })
                 .transpose()?
-                // Cargo's `OUT_DIR` names the checkout; the placeholder lets
-                // checkouts with the same declarations share a key.
+                // A shared variable names a tree in the checkout; the
+                // placeholder lets checkouts with the same declarations share
+                // a key.
                 .map(|value| {
-                    if name == "OUT_DIR" {
+                    if shared {
                         normalize_environment_value(&value, &self.mappings)
                     } else {
                         value
@@ -2138,12 +2283,13 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
         &normalize_output_text_with_aliases(stderr, &mappings),
     )?;
     let action_blob = stage_bytes(staging.path(), "action", action_bytes)?;
-    let metadata = canonical_json(&Metadata {
+    let ours = Metadata {
         kind: ADAPTER.into(),
         version: 1,
         stdout: stdout.0.clone(),
         stderr: stderr.0.clone(),
-    })?;
+    };
+    let metadata = canonical_json(&ours)?;
     let metadata = stage_bytes(staging.path(), "metadata", &metadata)?;
     blobs.extend([stdout, stderr, action_blob, metadata.clone()]);
     let mut requests = Vec::new();
@@ -2163,18 +2309,215 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
         result: RemoteActionResult {
             action: action.clone(),
             metadata: Some(metadata.0),
-            output_root: Some(root),
+            output_root: Some(root.clone()),
             version: 1,
         },
     });
     for response in session::request_agent(&requests)? {
         match response {
             AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
+            // A run under the same key that produced something else: the
+            // stored result is as much a run of these declared inputs as this
+            // one is, so keep it, and let the caller record the prediction
+            // that restores it next time.
+            AgentResponse::Error { message }
+                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE =>
+            {
+                match stored_result_differences(action, &ours, &root) {
+                    Ok(Some(differences)) => {
+                        session::report_shim_warning(&kept_result_warning(
+                            &stats_label(),
+                            &differences,
+                        ));
+                    }
+                    Ok(None) => bail!(message),
+                    Err(error) => {
+                        bail!("{message}, and the stored result could not be read: {error:#}")
+                    }
+                }
+            }
             AgentResponse::Error { message } => bail!(message),
             _ => bail!("cache agent returned an unexpected build-script store response"),
         }
     }
     Ok(())
+}
+
+/// One way a build-script run's result differs from the one stored for its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Difference {
+    Stdout,
+    Stderr,
+    /// An OUT_DIR entry added, dropped or written differently, by its path
+    /// within OUT_DIR; a directory ends in `/`.
+    OutDir(String),
+}
+
+/// Most OUT_DIR entries a kept-result warning names.
+const MAX_NAMED_DIFFERENCES: usize = 4;
+
+/// The stored result this run's store conflicted with, if restore would use
+/// it, and what this run differs from it in.
+fn stored_result_differences(
+    action: &CacheDigest,
+    ours: &Metadata,
+    our_root: &CacheDigest,
+) -> Result<Option<Vec<Difference>>> {
+    let responses = session::request_agent(&[AgentRequest::FindActionResult {
+        action: action.clone(),
+    }])?;
+    let Some(AgentResponse::ActionResult {
+        result: Some(stored),
+    }) = responses.into_iter().next()
+    else {
+        return Ok(None);
+    };
+    let (Some(metadata_digest), Some(stored_root)) = (&stored.metadata, &stored.output_root) else {
+        return Ok(None);
+    };
+    if stored.version != 1 || stored.action != *action {
+        return Ok(None);
+    }
+    let roots = find_blobs(std::slice::from_ref(metadata_digest))?;
+    let metadata: Metadata =
+        read_canonical_blob(&roots[0], metadata_digest, "build-script metadata")?;
+    if metadata.version != 1 || metadata.kind != ADAPTER {
+        return Ok(None);
+    }
+    // The streams restore replays; the tree is walked below.
+    find_blobs(&[metadata.stdout.clone(), metadata.stderr.clone()])?;
+    let load = |digest: &CacheDigest| -> Result<CacheDirectory> {
+        let path = find_blobs(std::slice::from_ref(digest))?.remove(0);
+        read_canonical_blob(&path, digest, "build-script output directory")
+    };
+    result_differences(&metadata, ours, stored_root, our_root, &load).map(Some)
+}
+
+/// What `ours` changes against `stored`: its streams, and every OUT_DIR entry
+/// whose contents, mode or presence differ, reading trees through `load`.
+fn result_differences(
+    stored: &Metadata,
+    ours: &Metadata,
+    stored_root: &CacheDigest,
+    our_root: &CacheDigest,
+    load: &dyn Fn(&CacheDigest) -> Result<CacheDirectory>,
+) -> Result<Vec<Difference>> {
+    let mut differences = Vec::new();
+    if stored.stdout != ours.stdout {
+        differences.push(Difference::Stdout);
+    }
+    if stored.stderr != ours.stderr {
+        differences.push(Difference::Stderr);
+    }
+    tree_differences(stored_root, our_root, "", load, &mut differences)?;
+    Ok(differences)
+}
+
+fn tree_differences(
+    stored: &CacheDigest,
+    ours: &CacheDigest,
+    prefix: &str,
+    load: &dyn Fn(&CacheDigest) -> Result<CacheDirectory>,
+    differences: &mut Vec<Difference>,
+) -> Result<()> {
+    if stored == ours {
+        return Ok(());
+    }
+    let (stored, ours) = (load(stored)?, load(ours)?);
+    let files = |directory: &CacheDirectory| {
+        directory
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.name.clone(),
+                    (file.digest.clone(), file.executable, file.mode),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let links = |directory: &CacheDirectory| {
+        directory
+            .symlinks
+            .iter()
+            .map(|link| (link.name.clone(), link.target.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let directories = |directory: &CacheDirectory| {
+        directory
+            .directories
+            .iter()
+            .map(|child| (child.name.clone(), child.digest.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let (stored_files, our_files) = (files(&stored), files(&ours));
+    let (stored_links, our_links) = (links(&stored), links(&ours));
+    for name in stored_files
+        .keys()
+        .chain(our_files.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        if stored_files.get(name) != our_files.get(name) {
+            differences.push(Difference::OutDir(format!("{prefix}{name}")));
+        }
+    }
+    for name in stored_links
+        .keys()
+        .chain(our_links.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        if stored_links.get(name) != our_links.get(name) {
+            differences.push(Difference::OutDir(format!("{prefix}{name}")));
+        }
+    }
+    let (stored_children, our_children) = (directories(&stored), directories(&ours));
+    for name in stored_children
+        .keys()
+        .chain(our_children.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        match (stored_children.get(name), our_children.get(name)) {
+            (Some(stored), Some(ours)) => {
+                tree_differences(stored, ours, &format!("{prefix}{name}/"), load, differences)?;
+            }
+            _ => differences.push(Difference::OutDir(format!("{prefix}{name}/"))),
+        }
+    }
+    Ok(())
+}
+
+/// The warning for a run that kept the result already stored for its key.
+fn kept_result_warning(label: &str, differences: &[Difference]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut files = 0;
+    for difference in differences {
+        match difference {
+            Difference::Stdout => parts.push("stdout".into()),
+            Difference::Stderr => parts.push("stderr".into()),
+            Difference::OutDir(path) => {
+                files += 1;
+                if files <= MAX_NAMED_DIFFERENCES {
+                    parts.push(format!("OUT_DIR {path}"));
+                }
+            }
+        }
+    }
+    if files > MAX_NAMED_DIFFERENCES {
+        parts.push(format!(
+            "{} more OUT_DIR entries",
+            files - MAX_NAMED_DIFFERENCES
+        ));
+    }
+    let read = if files > 0 {
+        "; the crates built against this script read its OUT_DIR, so they compile against the stored files"
+    } else {
+        ""
+    };
+    format!(
+        "{label}: kept the result already stored for this run's key; this run differed in {}. \
+         Both are runs of the same declared inputs, so later builds restore the stored one{read}",
+        parts.join(", ")
+    )
 }
 
 fn stage_bytes(directory: &Path, name: &str, bytes: &[u8]) -> Result<(CacheDigest, PathBuf)> {
@@ -2577,6 +2920,104 @@ mod tests {
             (2, 6, 2, 6),
             "(manifest generation, rustc, cc, build-script)"
         );
+    }
+
+    #[test]
+    fn a_build_script_is_predicted_per_target() {
+        let binary = CacheDigest::blake3(b"build script binary");
+        let native = invocation_digest(&binary, Some("aarch64-apple-darwin")).unwrap();
+        let cross = invocation_digest(&binary, Some("x86_64-unknown-linux-gnu")).unwrap();
+        assert_ne!(native, cross);
+        assert_eq!(
+            native,
+            invocation_digest(&binary, Some("aarch64-apple-darwin")).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_kept_result_names_what_differed() {
+        let digest = |text: &str| CacheDigest::blake3(text.as_bytes());
+        let metadata = |stdout: &str, stderr: &str| Metadata {
+            kind: ADAPTER.into(),
+            version: 1,
+            stdout: digest(stdout),
+            stderr: digest(stderr),
+        };
+        let file = |name: &str, contents: &str| CacheFileNode {
+            digest: digest(contents),
+            executable: false,
+            mode: 0o644,
+            name: name.into(),
+        };
+        let directory =
+            |files: Vec<CacheFileNode>, directories: Vec<CacheDirectoryNode>| CacheDirectory {
+                directories,
+                files,
+                symlinks: Vec::new(),
+                version: 1,
+            };
+        let stored_lib = directory(vec![file("libcrypto.a", "first")], Vec::new());
+        let our_lib = directory(vec![file("libcrypto.a", "second")], Vec::new());
+        let child = |name: &str, tree: &CacheDirectory| CacheDirectoryNode {
+            digest: CacheDigest::blake3(&canonical_json(tree).unwrap()),
+            mode: 0o755,
+            name: name.into(),
+        };
+        let stored_root = directory(
+            vec![file("bindings.rs", "same")],
+            vec![child("lib", &stored_lib)],
+        );
+        let our_root = directory(
+            vec![file("bindings.rs", "same"), file("extra.txt", "new")],
+            vec![child("lib", &our_lib)],
+        );
+        let trees: BTreeMap<CacheDigest, CacheDirectory> =
+            [&stored_lib, &our_lib, &stored_root, &our_root]
+                .into_iter()
+                .map(|tree| {
+                    (
+                        CacheDigest::blake3(&canonical_json(tree).unwrap()),
+                        tree.clone(),
+                    )
+                })
+                .collect();
+        let load = |digest: &CacheDigest| -> Result<CacheDirectory> {
+            trees
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| eyre::eyre!("no tree {digest:?}"))
+        };
+        let key = |tree: &CacheDirectory| CacheDigest::blake3(&canonical_json(tree).unwrap());
+
+        let differences = result_differences(
+            &metadata("directives", "noise 1"),
+            &metadata("directives", "noise 2"),
+            &key(&stored_root),
+            &key(&our_root),
+            &load,
+        )
+        .unwrap();
+        assert_eq!(
+            differences,
+            vec![
+                Difference::Stderr,
+                Difference::OutDir("extra.txt".into()),
+                Difference::OutDir("lib/libcrypto.a".into()),
+            ]
+        );
+        let warning = kept_result_warning("btls-sys build script", &differences);
+        assert!(
+            warning.starts_with("btls-sys build script: kept the result already stored"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("stderr, OUT_DIR extra.txt, OUT_DIR lib/libcrypto.a"),
+            "{warning}"
+        );
+        assert!(warning.contains("read its OUT_DIR"), "{warning}");
+
+        let quiet = kept_result_warning("noisy build script", &[Difference::Stderr]);
+        assert!(!quiet.contains("OUT_DIR"), "{quiet}");
     }
 
     #[cfg(unix)]
@@ -3098,6 +3539,72 @@ mod tests {
                 .unwrap()
                 .input
                 .digest
+        });
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn a_declared_shared_variable_survives_the_shim_replacing_it_and_keys_checkouts_alike() {
+        // A build that hands rustc generated sources through a variable of its
+        // own names it in MBX_SHARE_ENV, and its build script declares the
+        // variable as an input. Replacing it is process-wide, so the fixture
+        // runs in a child process of its own.
+        const CHILD_ENV: &str = "MBX_TEST_DECLARED_SHARED_VARIABLE";
+        const NAME: &str = "build_script::tests::a_declared_shared_variable_survives_the_shim_replacing_it_and_keys_checkouts_alike";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let digests = [(); 2].map(|()| {
+            let package = tempfile::tempdir().unwrap();
+            let generated = package.path().join("gen");
+            std::fs::create_dir_all(&generated).unwrap();
+            std::fs::write(generated.join("options.rs"), "pub const A: u8 = 1;\n").unwrap();
+            let source = package.path().join("src/lib.rs");
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(
+                &source,
+                "include!(concat!(env!(\"GEN_DIR\"), \"/options.rs\"));\n",
+            )
+            .unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo::rerun-if-env-changed=GEN_DIR\n",
+            )
+            .unwrap();
+            unsafe {
+                std::env::set_var(crate::out_dir::SHARE_ENV, "GEN_DIR");
+                std::env::set_var(session::SHARE_OUT_DIR_ENV, "1");
+                std::env::set_var(crate::out_dir::ROOT_ENV, root.path());
+                std::env::set_var(session::WORKSPACE_ROOT_ENV, package.path());
+                std::env::set_var("GEN_DIR", &generated);
+            }
+            let inputs = CompilationInputs::read(&out_dir, package.path()).unwrap();
+            // The shim hands rustc the stable copy after the key is taken.
+            crate::out_dir::stabilize_for(&source);
+            assert_ne!(
+                std::env::var_os("GEN_DIR").unwrap(),
+                generated.as_os_str(),
+                "the fixture's GEN_DIR was not replaced by a stable copy"
+            );
+            inputs.verify().unwrap();
+            crate::out_dir::restore();
+            inputs.input.digest
         });
         assert_eq!(digests[0], digests[1]);
     }
