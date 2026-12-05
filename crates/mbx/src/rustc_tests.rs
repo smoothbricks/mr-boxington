@@ -1366,7 +1366,7 @@ fn a_compilation_outside_the_session_target_maps_its_own_target() {
     let fixture = directory.path().join("fixture-test-root/nested/project");
     let fixture_target = fixture.join("target");
     let output = fixture_target.join("guard/deps");
-    let mappings = path_mappings_with_env(&fixture, Some(&output), None, |name| match name {
+    let mappings = path_mappings_with_env(&fixture, Some(&output), None, None, |name| match name {
         session::TARGET_DIR_ENV => Some(session_target.as_os_str().to_owned()),
         _ => None,
     });
@@ -1390,7 +1390,7 @@ fn a_compilation_outside_the_session_target_maps_its_own_target() {
 
     // The session's own compilations keep the session's target.
     let inside = session_target.join("debug/deps");
-    let mappings = path_mappings_with_env(&fixture, Some(&inside), None, |name| match name {
+    let mappings = path_mappings_with_env(&fixture, Some(&inside), None, None, |name| match name {
         session::TARGET_DIR_ENV => Some(session_target.as_os_str().to_owned()),
         _ => None,
     });

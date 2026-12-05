@@ -1047,7 +1047,9 @@ fn a_nix_store_driver_is_keyed_by_its_store_path() {
             path: workspace.join("src/a.c"),
             digest: digest_of("source"),
         }];
-        let prediction = invocation.invocation_digest(&context).unwrap();
+        let prediction = invocation
+            .invocation_digest(&context, &PathAliases::default())
+            .unwrap();
         (prediction, invocation.action(context).unwrap())
     };
     let (first_prediction, first) = keyed(nix_wrapper(WRAPPER));

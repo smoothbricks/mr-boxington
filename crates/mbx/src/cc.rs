@@ -461,7 +461,8 @@ fn record_precompiled_header(
     discovered.apply_to(context)?;
     // A PCH built while another was loaded keys that one by its build too.
     crate::pch_identity::substitute(context);
-    let action = invocation.action_with_path_binding(context.clone(), false)?;
+    let action =
+        invocation.action_with_path_binding(context.clone(), false, &PathAliases::default())?;
     crate::pch_identity::record(pch, &action.digest)
 }
 

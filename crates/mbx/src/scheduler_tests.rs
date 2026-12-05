@@ -809,7 +809,7 @@ fn a_cold_test_binary_starts_beside_a_live_compilation() {
     let held = pool.try_admit(1, None).unwrap().unwrap();
     let demand = Demand::test("cold-suite", Some(18));
     let plan = pool.demand_vector(&demand);
-    let mut state = AdmissionState::new((pool.clock)());
+    let mut state = AdmissionState::new((pool.clock)(), pool.events);
     let admitted = pool
         .try_admit_state(
             plan.resources,
